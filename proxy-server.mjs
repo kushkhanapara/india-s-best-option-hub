@@ -50,6 +50,8 @@ import { placeOrder as dhanPlaceOrder, getOrders as dhanGetOrders, getOrderStatu
 import { getPositions as dhanGetPositions, getHoldings as dhanGetHoldings, getFunds as dhanGetFunds, getTrades as dhanGetTrades, modifyOrder as dhanModifyOrder } from "./server/lib/dhanPortfolio.mjs";
 import { validateOrder, recordOrder } from "./server/lib/orderGuard.mjs";
 import * as tickBus from "./server/lib/tickBus.mjs";
+import { createBrokerFeedHost, isBrokerInstrumentKey } from "./server/lib/brokerFeedHost.mjs";
+import { INDEX_KEYS as UPSTOX_INDEX_KEYS } from "./server/brokers/upstoxInstruments.mjs";
 import * as riskEngine from "./server/lib/riskEngine.mjs";
 import * as panicLayer from "./server/lib/panicLayer.mjs";
 import * as panicGate from "./server/lib/panicGate.mjs";
@@ -1238,6 +1240,17 @@ export function decodeBrokerCreds(header) {
   }
 }
 
+/**
+ * The browser's active non-Dhan broker for /api/x/* routes: x-broker-id + x-broker-credentials, or null.
+ * Dhan keeps its own x-dhan-* headers and credential policy.
+ */
+function activeBrokerFromHeaders(req) {
+  const id = String(req.headers["x-broker-id"] ?? "").toLowerCase();
+  if (!id || id === "dhan" || !BROKER_ID_RE.test(id) || !brokerRegistry.has(id)) return null;
+  const creds = decodeBrokerCreds(req.headers["x-broker-credentials"]);
+  return creds ? { id, adapter: brokerRegistry.get(id), creds } : null;
+}
+
 function brokerCredTag(creds) {
   if (!creds) return "none";
   const sorted = Object.keys(creds).sort().map((k) => `${k}=${creds[k]}`).join("&");
@@ -2099,13 +2112,30 @@ function chainRowsFromDhan(data) {
   return Object.entries(data?.oc || {}).map(([k, v]) => ({ strikePrice: toNum(k), ce: legFromDhan(v?.ce), pe: legFromDhan(v?.pe) })).filter((r) => r.strikePrice > 0).sort((a, b) => a.strikePrice - b.strikePrice);
 }
 
-async function chainMulti(symbol, expiriesParam, creds) {
+async function chainMulti(symbol, expiriesParam, creds, broker = null) {
   const pick = (list) => {
     if (expiriesParam === "all") return list.slice(0, 8);
     if (expiriesParam === "next3") return list.slice(0, 3);
     const wanted = expiriesParam.split(",").map((s) => vExpiry(s.trim())).filter(Boolean).slice(0, 8);
     return wanted.filter((w) => list.includes(w));
   };
+  // The active non-Dhan broker first (its adapter answers in Dhan's chain shape), then Dhan, then NSE.
+  if (broker && typeof broker.adapter.fetchOptionChain === "function" && typeof broker.adapter.fetchExpiryList === "function") {
+    try {
+      const list = (await broker.adapter.fetchExpiryList(broker.creds, symbol)).data ?? [];
+      const out = [];
+      let spot = 0;
+      for (const e of pick(list)) {
+        const oc = await broker.adapter.fetchOptionChain(broker.creds, symbol, e);
+        spot = spot || toNum(oc.data?.last_price);
+        out.push({ expiry: e, chain: chainRowsFromDhan(oc.data) });
+      }
+      if (out.some((x) => x.chain.length)) return { data: { symbol, spot, expiries: out }, source: broker.id };
+    } catch (e) {
+      if (e instanceof InputError) throw e;
+      /* fall through to Dhan / NSE */
+    }
+  }
   if (creds && UNDERLYING_MAP[symbol]) {
     try {
       const list = (await dhanExpiryList(symbol, creds)).data;
@@ -2488,7 +2518,7 @@ async function handleSnapshots(params) {
  * `creds` is a function, called only by the routes that use Dhan: a malformed x-dhan-* header must
  * not turn NSE-only routes (ban list, holidays, snapshots and so on) into 400s.
  */
-export async function handleX(route, params, creds = () => null) {
+export async function handleX(route, params, creds = () => null, broker = () => null) {
   switch (route) {
     case "lot-sizes":
       return envelope("lot-sizes", 6 * 3600000, "nse", async () => {
@@ -2659,7 +2689,34 @@ export async function handleX(route, params, creds = () => null) {
       const raw = String(params.get("expiries") || "next3");
       if (raw !== "next3" && raw !== "all" && !/^[0-9A-Za-z,-]{10,120}$/.test(raw)) throw new InputError("expiries must be next3, all or a comma list of dates");
       const dhanCreds = creds();
-      return envelope(`chain-multi:${symbol}:${raw}:${dhanCreds ? `d${credTag(dhanCreds)}` : "n"}`, 15000, dhanCreds ? "dhan" : "nse", () => chainMulti(symbol, raw, dhanCreds));
+      const b = broker();
+      const tag = `${b ? `${b.id}${brokerCredTag(b.creds)}` : ""}:${dhanCreds ? `d${credTag(dhanCreds)}` : "n"}`;
+      return envelope(`chain-multi:${symbol}:${raw}:${tag}`, 15000, dhanCreds ? "dhan" : "nse", () => chainMulti(symbol, raw, dhanCreds, b));
+    }
+
+    case "futures-signals": {
+      // Daily and opening-range candles for every near-month future, from the active broker (Upstox).
+      const b = broker();
+      if (!b || typeof b.adapter.fetchFuturesSignalData !== "function") {
+        return { status: 422, body: { data: null, meta: { source: "cache", asOf: Date.now(), stale: true, reason: "no-live-broker" } } };
+      }
+      return envelope(`futures-signals:${b.id}${brokerCredTag(b.creds)}`, 60_000, b.id, async () => {
+        const r = await b.adapter.fetchFuturesSignalData(b.creds);
+        return { data: r.data, asOf: r.data?.asOf };
+      });
+    }
+
+    case "futures-screener": {
+      // Live futures snapshot from the active broker (Upstox today). No broker that offers it: 422, and the
+      // page falls back to the NSE bhavcopy.
+      const b = broker();
+      if (!b || typeof b.adapter.fetchFuturesSnapshot !== "function") {
+        return { status: 422, body: { data: null, meta: { source: "cache", asOf: Date.now(), stale: true, reason: "no-live-broker" } } };
+      }
+      return envelope(`futures-screener:${b.id}${brokerCredTag(b.creds)}`, 5000, b.id, async () => {
+        const r = await b.adapter.fetchFuturesSnapshot(b.creds);
+        return { data: r.data, asOf: r.data?.asOf };
+      });
     }
 
     default:
@@ -2901,17 +2958,45 @@ let dhanWSHalted = false;
 let lastDisconnectCode = null;
 
 function feedStatus() {
+  const broker = brokerFeed.status();
   return {
     type: "status",
-    connected: dhanWSConnected,
+    connected: dhanWSConnected || broker.connected,
     dhanConnected: dhanWSConnected,
+    broker: broker.broker,
+    brokerConnected: broker.connected,
+    brokerReason: broker.reason,
     disconnectCode: lastDisconnectCode,
     message: lastDisconnectCode ? DISCONNECT_MESSAGES[lastDisconnectCode] || `Dhan disconnect code ${lastDisconnectCode}` : null,
     instrumentCount: subscribed.size,
   };
 }
 
+/** Dhan streams numeric security ids only; broker instrument keys belong to the broker feed. */
+const dhanOnly = (list) => list.filter((i) => /^\d+$/.test(String(i.SecurityId)));
+
+// Live feed from the active non-Dhan broker (Upstox). Its ticks use the same keys as Dhan's and go
+// to the browsers only: the server risk engine (tickBus) stays on the Dhan feed its orders use.
+const brokerFeed = createBrokerFeedHost({
+  registry: brokerRegistry,
+  indexTokens: { upstox: UPSTOX_INDEX_KEYS },
+  indexIds: INDEX_SECURITY_IDS,
+  onTick: (tick) => {
+    const merged = { ...(latestTicks.get(tick.key) || {}), ...tick };
+    latestTicks.set(tick.key, merged);
+    broadcast(merged);
+  },
+  onStatus: () => broadcast(feedStatus()),
+  log: (m) => console.log(m),
+});
+
+function syncBrokerFeed() {
+  brokerFeed.sync([...subscribed.values()]);
+}
+
 function sendSubscriptions(list) {
+  syncBrokerFeed();
+  list = dhanOnly(list);
   if (!dhanWS || dhanWS.readyState !== WebSocket.OPEN) return;
   for (let i = 0; i < list.length; i += 100) {
     const chunk = list.slice(i, i + 100);
@@ -2923,7 +3008,9 @@ function sendSubscriptions(list) {
 function releaseInstruments(list) {
   if (!list.length) return;
   for (const i of list) latestTicks.delete(SubscriptionRegistry.keyOf(i));
-  if (!dhanWS || dhanWS.readyState !== WebSocket.OPEN) return;
+  syncBrokerFeed();
+  list = dhanOnly(list);
+  if (!list.length || !dhanWS || dhanWS.readyState !== WebSocket.OPEN) return;
   for (let i = 0; i < list.length; i += 100) {
     const chunk = list.slice(i, i + 100);
     // RequestCode 22 = unsubscribe (full packet), the counterpart of 21.
@@ -3066,7 +3153,8 @@ export function validateSubscribe(instruments) {
   return instruments.map((i) => {
     const seg = String(i?.ExchangeSegment ?? "");
     const id = String(i?.SecurityId ?? "");
-    if (!SEGMENT_NAMES.has(seg) || !/^\d{1,10}$/.test(id)) throw new InputError("Invalid instrument in subscribe payload");
+    // A numeric Dhan id, or a broker instrument key ("NSE_FO|50978") that a broker chain leg carries.
+    if (!SEGMENT_NAMES.has(seg) || !(/^\d{1,10}$/.test(id) || (id.length <= 64 && isBrokerInstrumentKey(id)))) throw new InputError("Invalid instrument in subscribe payload");
     return { ExchangeSegment: seg, SecurityId: id };
   });
 }
@@ -3105,6 +3193,7 @@ localWSS.on("connection", (ws) => {
   const cleanup = () => {
     clearInterval(msgWindow);
     releaseFeedCreds(ws);
+    brokerFeed.release(ws);
     releaseInstruments(subscribed.release(ws));
   };
   // ws emits 'error' for protocol violations (frame over maxPayload, invalid UTF-8, bad opcode).
@@ -3124,7 +3213,15 @@ localWSS.on("connection", (ws) => {
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (!msg || typeof msg !== "object") return;
     try {
-      if (msg.type === "configure") {
+      if (msg.type === "configure" && msg.broker !== undefined) {
+        // { type: "configure", broker: "upstox", credentials: <base64 JSON, as x-broker-credentials> }
+        const id = String(msg.broker).toLowerCase();
+        if (!BROKER_ID_RE.test(id) || id === "dhan" || !brokerRegistry.has(id)) throw new InputError("Unknown broker for the live feed");
+        const creds = decodeBrokerCreds(typeof msg.credentials === "string" ? msg.credentials : "");
+        if (!creds) throw new InputError("configure needs broker credentials");
+        if (!brokerFeed.configure(ws, id, creds)) throw new InputError(`${id} has no live feed`);
+        syncBrokerFeed(); // the pinned index feeds, plus whatever browsers already watch
+      } else if (msg.type === "configure") {
         if (!msg.clientId || !msg.accessToken) throw new InputError("configure needs clientId and accessToken");
         const creds = resolveDhanCreds(String(msg.clientId), String(msg.accessToken));
         if (creds) {
@@ -3135,6 +3232,7 @@ localWSS.on("connection", (ws) => {
       } else if (msg.type === "unconfigure") {
         // Sent by the browser when the user removes their keys.
         releaseFeedCreds(ws);
+        brokerFeed.release(ws);
       } else if (msg.type === "subscribe") {
         const list = validateSubscribe(msg.instruments);
         const { added, released } = subscribed.subscribe(ws, list);
@@ -3143,6 +3241,8 @@ localWSS.on("connection", (ws) => {
       } else if (msg.type === "unsubscribe") {
         const list = validateSubscribe(msg.instruments);
         releaseInstruments(subscribed.unsubscribe(ws, list));
+      } else if (msg.type === "unconfigure-broker") {
+        brokerFeed.release(ws);
       }
     } catch (e) {
       ws.send(JSON.stringify({ type: "error", message: truncate(e.message, 120) }));
@@ -3270,6 +3370,7 @@ function healthPayload() {
     uptime: process.uptime(),
     websocket: {
       dhanConnected: dhanWSConnected,
+      brokerFeed: brokerFeed.status(),
       browserClients: localWSS.clients.size,
       instrumentsSubscribed: subscribed.size,
       cachedTicks: latestTicks.size,
@@ -3294,7 +3395,7 @@ export const server = http.createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-dhan-client-id, x-dhan-access-token, x-broker-credentials");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-dhan-client-id, x-dhan-access-token, x-broker-id, x-broker-credentials");
     res.setHeader("Access-Control-Max-Age", "600");
   }
   if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
@@ -3399,7 +3500,7 @@ export const server = http.createServer(async (req, res) => {
       return res.end(snapshotsToCsvText(snapshots));
     }
     if (path.startsWith("/api/x/")) {
-      const out = await handleX(path.slice("/api/x/".length), params, creds);
+      const out = await handleX(path.slice("/api/x/".length), params, creds, () => activeBrokerFromHeaders(req));
       if (!out) return send(res, 404, { data: null, meta: { source: "cache", asOf: Date.now(), stale: true, reason: "Unknown /api/x route" } });
       return send(res, out.status, out.body);
     }

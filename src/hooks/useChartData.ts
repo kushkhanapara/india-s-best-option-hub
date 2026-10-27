@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { proxyFetchJSON, shouldTryProxy } from "@/lib/api/proxyClient";
 import { istDateString } from "@/lib/options";
+import { fetchBrokerCandles } from "@/lib/marketApi";
 import type { ColumnarCandlesDTO, InstrumentMasterDTO } from "@/lib/types/market";
 
 export interface OHLCVCandle {
@@ -241,6 +242,15 @@ async function fetchYahooHistorical(symbol: string, range: string): Promise<OHLC
 export async function fetchHistorical(symbol: string, range: string): Promise<OHLCVCandle[]> {
   // Proxy known to be down (inside the reachability backoff): skip all three sources at once.
   if (!shouldTryProxy()) return [];
+  // The active non-Dhan broker (Upstox) first: it is the connection the user chose.
+  try {
+    const { interval, daysBack } = rangeToParams(range);
+    const brokerInterval = interval === "15" ? "15m" : interval === "60" ? "60m" : "1d";
+    const candles = await fetchBrokerCandles(symbol, brokerInterval, istDaysAgo(daysBack), istDaysAgo(0));
+    if (candles && candles.length > 0) return candles;
+  } catch {
+    // Broker unavailable (expired token / rate limit) — fall through to Dhan / Yahoo.
+  }
   // Try Dhan first for symbols we can resolve instantly (no 30MB CSV download).
   const mapped = lookupSecurity(symbol);
   if (mapped) {

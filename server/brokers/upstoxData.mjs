@@ -48,7 +48,7 @@ function checkKey(token) {
 }
 
 /** Raw /v2/market-quote/quotes rows indexed by instrument_key. */
-async function quotesByKey(creds, keys) {
+export async function quotesByKey(creds, keys) {
   const out = new Map();
   for (let i = 0; i < keys.length; i += QUOTE_BATCH) {
     const chunk = keys.slice(i, i + QUOTE_BATCH);

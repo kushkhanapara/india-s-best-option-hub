@@ -11,9 +11,9 @@
  *   decides. The first success, or a good /health, resets it. See "Reachability gate" below.
  */
 import { useSyncExternalStore } from "react";
-import { getDhanCredentials } from "@/lib/brokerConfig";
+import { getActiveBroker, getBrokerInfo, getDhanCredentials } from "@/lib/brokerConfig";
 
-export type ProxySource = "dhan" | "nse" | "bse" | "yahoo" | "cache" | "sample";
+export type ProxySource = "dhan" | "upstox" | "nse" | "bse" | "yahoo" | "cache" | "sample";
 
 export interface ProxyMeta {
   source: ProxySource;
@@ -67,6 +67,30 @@ export function proxyWsUrl(base: string = PROXY_BASE): string {
   }
 }
 
+/** UTF-8 safe base64 of a credential map, for the x-broker-credentials header. */
+export function encodeCredsHeader(values: Record<string, string>): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(values));
+  let binary = "";
+  bytes.forEach((b) => {
+    binary += String.fromCharCode(b);
+  });
+  return btoa(binary);
+}
+
+/** The active broker when it is an integrated non-Dhan broker (Upstox, ...), or null. */
+export function activeOtherBroker(): { brokerId: string; values: Record<string, string> } | null {
+  const active = getActiveBroker();
+  if (!active || active.brokerId === "dhan") return null;
+  return getBrokerInfo(active.brokerId)?.integrated ? active : null;
+}
+
+/** Headers naming the active non-Dhan broker and its keys, so /api/x routes can use it first. */
+export function brokerHeaders(): Record<string, string> {
+  const broker = activeOtherBroker();
+  if (!broker) return {};
+  return { "x-broker-id": broker.brokerId, "x-broker-credentials": encodeCredsHeader(broker.values) };
+}
+
 /** Headers carrying the browser-stored Dhan credentials (empty object when none are set). */
 export function dhanHeaders(): Record<string, string> {
   const creds = getDhanCredentials();
@@ -87,7 +111,7 @@ export function buildProxyUrl(path: string, params?: Record<string, string | num
   return `${base}${cleanPath}${qs ? `?${qs}` : ""}`;
 }
 
-const SOURCES: ReadonlySet<string> = new Set(["dhan", "nse", "bse", "yahoo", "cache", "sample"]);
+const SOURCES: ReadonlySet<string> = new Set(["dhan", "upstox", "nse", "bse", "yahoo", "cache", "sample"]);
 
 function offlineMeta(reason: string): ProxyMeta {
   return { source: "cache", asOf: Date.now(), stale: true, reason };
@@ -358,7 +382,7 @@ export async function proxyGet<T>(
   const url = buildProxyUrl(path, params);
   const { signal, cleanup, timedOut } = linkSignals(opts?.timeoutMs ?? 15000, opts?.signal);
   try {
-    const res = await fetch(url, { headers: { Accept: "application/json", ...dhanHeaders() }, signal });
+    const res = await fetch(url, { headers: { Accept: "application/json", ...dhanHeaders(), ...brokerHeaders() }, signal });
     recordOutcome("http");
     let body: unknown = null;
     try {

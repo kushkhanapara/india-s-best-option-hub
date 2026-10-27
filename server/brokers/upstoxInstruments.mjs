@@ -137,3 +137,43 @@ async function loadMaster() {
 export async function fetchInstruments() {
   return { status: "success", data: await loadMaster() };
 }
+
+/** F&O stock symbol -> NSE_EQ instrument_key, from the daily master (only stocks that have NSE F&O). */
+export async function stockKeyMap() {
+  const rows = await loadMaster();
+  const fno = new Set();
+  for (const r of rows) if (r.instrumentType === "FUTSTK" && r.exchange === "NFO") fno.add(r.underlying);
+  const out = new Map();
+  for (const r of rows) if (r.instrumentType === "EQ" && r.exchange === "NSE" && fno.has(r.tradingSymbol)) out.set(r.tradingSymbol, r.token);
+  return out;
+}
+
+/**
+ * App symbol -> the instrument_key Upstox option-chain/contract/LTP calls take: the fixed index keys
+ * first, then the NSE_EQ key of an F&O stock from the master (so index calls never load the master).
+ */
+export async function underlyingKey(symbol) {
+  const sym = String(symbol ?? "").toUpperCase();
+  if (INDEX_KEYS[sym]) return INDEX_KEYS[sym];
+  if (!/^[A-Z0-9&-]{1,20}$/.test(sym)) throw new Error(`Unknown symbol for Upstox: ${symbol}`);
+  const key = (await stockKeyMap()).get(sym);
+  if (!key) throw new Error(`Unknown symbol for Upstox: ${sym}. Use an index (${Object.keys(INDEX_KEYS).join(", ")}) or an NSE F&O stock.`);
+  return key;
+}
+
+/**
+ * Every live futures contract by underlying, nearest expiry first:
+ * Map<underlying, [{ token, expiry, lotSize, tradingSymbol, kind: "FUTIDX" | "FUTSTK" }]>.
+ * NFO only (BSE index futures are thinly traded and NSE is what the screener compares against).
+ */
+export async function futuresByUnderlying(today = new Date(Date.now() + IST_OFFSET_MS).toISOString().slice(0, 10)) {
+  const out = new Map();
+  for (const r of await loadMaster()) {
+    if (r.exchange !== "NFO" || (r.instrumentType !== "FUTSTK" && r.instrumentType !== "FUTIDX") || r.expiry < today) continue;
+    const list = out.get(r.underlying) ?? [];
+    list.push({ token: r.token, expiry: r.expiry, lotSize: r.lotSize, tradingSymbol: r.tradingSymbol, kind: r.instrumentType });
+    out.set(r.underlying, list);
+  }
+  for (const list of out.values()) list.sort((a, b) => (a.expiry < b.expiry ? -1 : 1));
+  return out;
+}

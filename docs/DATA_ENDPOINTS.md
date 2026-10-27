@@ -167,7 +167,7 @@ Array<{ date: string; symbol: string; name: string; client: string; side: "BUY" 
 ```
 
 ### `GET /api/x/chain-multi?symbol=&expiries=next3|all|<iso,iso,…>`
-Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s), otherwise NSE option-chain-v3. `all` is capped at 8 expiries. SENSEX and BANKEX need Dhan keys.
+The active non-Dhan broker first when the browser sends `x-broker-id` + `x-broker-credentials` (Upstox; `meta.source: "upstox"`), then Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s), otherwise NSE option-chain-v3. `all` is capped at 8 expiries. SENSEX and BANKEX need Dhan or Upstox keys.
 ```ts
 {
   symbol: string;
@@ -181,6 +181,21 @@ Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s
 // { ltp, oi, oiChange, volume, iv /* % */, delta, gamma, theta, vega, bidPrice, askPrice,
 //   change?, pChange?, prevClose?, bidQty?, askQty?, securityId? }
 // NSE legs carry zero Greeks; enrich them client-side with enrichChain() from @/lib/options.
+```
+
+### `GET /api/x/futures-screener`
+Live snapshot of every NSE index and stock future (near, next, far) plus its spot, from the active broker's batched quotes (Upstox: ~850 keys in 2 calls). Needs `x-broker-id: upstox` + `x-broker-credentials`; without a broker that offers it the route answers 422 with `meta.reason: "no-live-broker"` and the page falls back to the bhavcopy. Cached 5 s. OI change compares with the last OI the proxy saw on an earlier day (`.cache/snapshots/upstoxFutOI`), so it is `null` until one exists.
+```ts
+{
+  asOf: number;
+  rows: Array<{
+    symbol: string; kind: "FUTIDX" | "FUTSTK"; spot: number | null; spotChgPct: number | null;
+    basis: number | null; basisPct: number | null;
+    contracts: Array<{ token: string; tradingSymbol: string; expiry: string; lotSize: number; ltp: number | null;
+      prevClose: number | null; chgPct: number | null; oi: number | null; prevOi: number | null;
+      oiChgPct: number | null; volume: number | null; buildup: string }>;
+  }>;
+}
 ```
 Client hook: `useChainMulti(symbol, expiries)` in `src/hooks/useMarketData.ts` (falls back to a labelled sample chain).
 

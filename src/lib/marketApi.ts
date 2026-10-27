@@ -5,11 +5,12 @@
  * loosely-typed upstream DTOs from src/lib/types/market.ts.
  */
 import type { ExpiryDate, IndexData } from "./mockData";
-import { getActiveBroker, getBrokerInfo } from "./brokerConfig";
 import { calendarDaysBetween, formatDateIST, istDateString, normalizeExpiry } from "@/lib/options";
 import {
   PROXY_BASE,
+  activeOtherBroker,
   dhanHeaders,
+  encodeCredsHeader,
   markProxyOffline,
   markProxyOnline,
   proxyFetchJSON,
@@ -112,22 +113,7 @@ export function legacyStamp(raw: unknown): { stale: boolean; cachedAt: number | 
 
 // ── Generic multi-broker proxy (server/brokers/registry.mjs) ──
 
-/** UTF-8 safe base64 of a credential map, for the x-broker-credentials header. */
-export function encodeCredsHeader(values: Record<string, string>): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(values));
-  let binary = "";
-  bytes.forEach((b) => {
-    binary += String.fromCharCode(b);
-  });
-  return btoa(binary);
-}
-
-/** The active broker when it is an integrated non-Dhan broker (its data goes through /api/broker-proxy). */
-function activeOtherBroker(): { brokerId: string; values: Record<string, string> } | null {
-  const active = getActiveBroker();
-  if (!active || active.brokerId === "dhan") return null;
-  return getBrokerInfo(active.brokerId)?.integrated ? active : null;
-}
+export { encodeCredsHeader };
 
 async function fetchBrokerProxy<T>(broker: { brokerId: string; values: Record<string, string> }, endpoint: string, params: Record<string, string>): Promise<T> {
   // proxyFetchJSON only attaches x-dhan-* headers; the broker's own keys travel in x-broker-credentials.
@@ -441,8 +427,8 @@ async function fetchOtherBrokerChain(
     ...parsed,
     expiries,
     expiry: normalizeExpiry(raw.expiry ?? expiry ?? "") || expiries[0]?.value || "",
-    // The chain parser and the UI only distinguish Dhan-shaped data from NSE data.
-    source: "dhan",
+    // Every broker answers in Dhan's shape; Upstox is named so the source badge says who answered.
+    source: broker.brokerId === "upstox" ? "upstox" : "dhan",
     afterHours: !!raw.afterHours,
     stale,
     cachedAt: raw.cachedAt ?? null,
@@ -487,13 +473,23 @@ export async function fetchLiveOptionChain(symbol: string, expiry?: string): Pro
 
 export interface ExpiryListResult {
   list: ExpiryDate[];
-  /** Which source answered: Dhan first, then the NSE option chain. */
-  source: "dhan" | "nse";
+  /** Which source answered: the active broker (Upstox) or Dhan first, then the NSE option chain. */
+  source: "dhan" | "upstox" | "nse";
 }
 
-/** Dhan expiry list, normalised to ISO. Falls back to the NSE chain's expiry list. */
+/** Expiry list from the active broker, then Dhan, normalised to ISO. Falls back to the NSE chain's list. */
 export async function fetchExpiryList(symbol: string): Promise<ExpiryListResult> {
   const sym = symbol.toUpperCase();
+  const other = activeOtherBroker();
+  if (other) {
+    try {
+      const raw = await fetchBrokerProxy<DhanExpiryListDTO>(other, "expiry-list", { symbol: sym });
+      const list = toExpiryDates(raw?.data);
+      if (list.length > 0) return { list, source: other.brokerId === "upstox" ? "upstox" : "dhan" };
+    } catch {
+      /* try Dhan */
+    }
+  }
   try {
     const raw = await fetchDhanProxy<DhanExpiryListDTO>("expiry-list", { symbol: sym });
     const list = toExpiryDates(raw?.data);
@@ -779,3 +775,73 @@ export async function fetchYahooChart(symbol: string, interval: string = "D", fr
 // ── Order placement (Dhan only, real money): see dhanOrderApi.ts ──
 export { placeOrder, fetchOrders, cancelOrder } from "./dhanOrderApi";
 export type { PlaceOrderParams, DhanOrderResult } from "./dhanOrderApi";
+
+// ── Candles from the active non-Dhan broker ──
+
+/** Upstox keys for index underlyings (the instrument master names indices differently from the app). */
+const UPSTOX_INDEX_KEYS: Record<string, string> = {
+  NIFTY: "NSE_INDEX|Nifty 50",
+  BANKNIFTY: "NSE_INDEX|Nifty Bank",
+  FINNIFTY: "NSE_INDEX|Nifty Fin Service",
+  MIDCPNIFTY: "NSE_INDEX|NIFTY MID SELECT",
+  SENSEX: "BSE_INDEX|SENSEX",
+  BANKEX: "BSE_INDEX|BANKEX",
+};
+
+export interface BrokerRef {
+  token: string;
+  exchange: string;
+}
+
+const brokerRefCache = new Map<string, BrokerRef | null>();
+
+/** Spot instrument of an index or NSE stock on the active broker (Upstox only), or null. */
+export async function resolveBrokerSpotRef(symbol: string): Promise<BrokerRef | null> {
+  const broker = activeOtherBroker();
+  if (broker?.brokerId !== "upstox") return null;
+  const sym = symbol.toUpperCase();
+  const index = UPSTOX_INDEX_KEYS[sym];
+  if (index) return { token: index, exchange: index.startsWith("BSE") ? "BSE" : "NSE" };
+  if (brokerRefCache.has(sym)) return brokerRefCache.get(sym) ?? null;
+  const raw = await fetchBrokerProxy<{ data?: Array<{ token?: string; exchange?: string }> }>(broker, "instruments", {
+    underlying: sym,
+    instrumentType: "EQ",
+  });
+  const row = (raw?.data ?? []).find((r) => r.exchange === "NSE" && r.token);
+  const ref = row?.token ? { token: row.token, exchange: "NSE" } : null;
+  brokerRefCache.set(sym, ref);
+  return ref;
+}
+
+export interface BrokerCandle {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+/**
+ * Candles for `symbol` from the active broker, or null when no broker can serve it (the caller then
+ * falls back to Dhan / Yahoo). `from` / `to` are IST yyyy-mm-dd.
+ */
+export async function fetchBrokerCandles(
+  symbol: string,
+  interval: "15m" | "60m" | "1d",
+  from: string,
+  to: string,
+): Promise<BrokerCandle[] | null> {
+  const broker = activeOtherBroker();
+  if (!broker) return null;
+  const ref = await resolveBrokerSpotRef(symbol);
+  if (!ref) return null;
+  const raw = await fetchBrokerProxy<{ data?: BrokerCandle[] }>(broker, "historical", {
+    token: ref.token,
+    exchange: ref.exchange,
+    interval,
+    from,
+    to,
+  });
+  return Array.isArray(raw?.data) ? raw.data.filter((c) => Number.isFinite(c?.time) && c.close > 0) : null;
+}

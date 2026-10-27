@@ -258,6 +258,9 @@ export default function DashboardLayout() {
   const hasDhanKeys = Boolean(
     activeBroker?.brokerId === "dhan" && activeBroker.values.clientId && activeBroker.values.accessToken,
   );
+  const hasUpstoxKeys = Boolean(activeBroker?.brokerId === "upstox" && activeBroker.values.accessToken);
+  const hasBrokerKeys = hasDhanKeys || hasUpstoxKeys;
+  const brokerLabel = hasUpstoxKeys ? "Upstox" : "Dhan";
 
   const openSearch = useCallback(() => {
     setPaletteMounted(true);
@@ -464,12 +467,12 @@ export default function DashboardLayout() {
                         <Badge variant={isLiveData ? "bullish" : "bearish"}>{isLiveData ? "Live" : "Offline"}</Badge>
                       </div>
                       <div className="flex items-center justify-between">
-                        <span className="text-muted-foreground">Dhan API keys</span>
-                        <Badge variant={hasDhanKeys ? "bullish" : "warning"}>{hasDhanKeys ? "Configured" : "Not set"}</Badge>
+                        <span className="text-muted-foreground">{brokerLabel} API keys</span>
+                        <Badge variant={hasBrokerKeys ? "bullish" : "warning"}>{hasBrokerKeys ? "Configured" : "Not set"}</Badge>
                       </div>
                       <div className="flex items-center justify-between">
                         <span className="text-muted-foreground">Source</span>
-                        <span className="font-medium">{isLiveData ? "Dhan / NSE" : "None"}</span>
+                        <span className="font-medium">{isLiveData ? `${brokerLabel} / NSE` : "None"}</span>
                       </div>
                       <div className="flex items-center justify-between">
                         <span className="text-muted-foreground">Last refresh</span>
@@ -477,7 +480,7 @@ export default function DashboardLayout() {
                       </div>
                     </div>
 
-                    {!hasDhanKeys && (
+                    {!hasBrokerKeys && (
                       <Button
                         variant="secondary"
                         className="w-full"

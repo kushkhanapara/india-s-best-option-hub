@@ -2,6 +2,7 @@
  * WebSocket client: singleton for the proxy's live-feed relay.
  *
  *   Dhan feed (binary) → proxy-server.mjs (parses, JSON) → this client → React hooks
+ *   Upstox feed (protobuf) → proxy-server.mjs (same JSON tick shape and keys) → this client
  *
  * Ticks are keyed by "segment:securityId" (for example "IDX_I:13"), because security ids are only
  * unique within an exchange segment. Two statuses are tracked separately: whether the browser can
@@ -13,7 +14,7 @@
  * MAX_RECONNECT_FAILURES consecutive failures until the gate sees the proxy come back.
  */
 import { getDhanCredentials, onBrokerCredentialsChange } from "./brokerConfig";
-import { markProxyOnline, proxyWsUrl, subscribeProxyStatus, type ProxyGateSnapshot } from "./api/proxyClient";
+import { activeOtherBroker, encodeCredsHeader, markProxyOnline, proxyWsUrl, subscribeProxyStatus, type ProxyGateSnapshot } from "./api/proxyClient";
 import { SECURITY_ID_TO_SYMBOL, SYMBOL_TO_SECURITY_ID, tickKey, toWireInstrument, type InstrumentRef } from "./instrumentKeys";
 
 /** Consecutive failed connects before the client gives up until the proxy gate flips back online. */
@@ -88,8 +89,10 @@ export interface TickData {
 export interface FeedStatus {
   /** Browser ↔ proxy socket is open. */
   proxyConnected: boolean;
-  /** Proxy ↔ Dhan feed is live. */
+  /** Proxy ↔ upstream feed is live (Dhan, or the active broker named in `broker`). */
   dhanConnected: boolean;
+  /** The non-Dhan broker whose feed is live (for example "upstox"), or null. */
+  broker?: string | null;
   /** Last Dhan disconnect code (805–810) or null. */
   disconnectCode: number | null;
   message: string | null;
@@ -130,8 +133,12 @@ export function mergeTick(prev: TickData | undefined, next: Partial<TickData> & 
 
 interface StatusMessage {
   type: "status";
+  /** Any upstream feed (Dhan or the active broker) is live. */
   connected?: boolean;
   dhanConnected?: boolean;
+  broker?: string | null;
+  brokerConnected?: boolean;
+  brokerReason?: string | null;
   disconnectCode?: number | null;
   message?: string | null;
 }
@@ -155,6 +162,7 @@ class MarketWebSocket {
   private hold: ReconnectHold = null;
   private intentionalClose = false;
   private lastCredentialFingerprint: string | null = null;
+  private lastBrokerFingerprint: string | null = null;
   private status: FeedStatus = { proxyConnected: false, dhanConnected: false, disconnectCode: null, message: null };
   /** Instruments wanted through subscribeInstrument(), replayed on every (re)connect. key → ref */
   private desired = new Map<string, InstrumentRef>();
@@ -212,6 +220,7 @@ class MarketWebSocket {
       this.hold = null;
       markProxyOnline();
       this.lastCredentialFingerprint = null;
+      this.lastBrokerFingerprint = null;
       this.setStatus({ proxyConnected: true });
       this.sendCredentials();
       this.replaySubscriptions();
@@ -226,11 +235,14 @@ class MarketWebSocket {
         return;
       }
       if (isStatus(msg)) {
-        const dhan = msg.dhanConnected ?? msg.connected ?? false;
+        // "dhanConnected" in FeedStatus means "live ticks are flowing", from Dhan or the active broker.
+        const dhan = msg.connected ?? msg.dhanConnected ?? false;
+        const brokerReason = msg.brokerConnected === false && msg.brokerReason ? msg.brokerReason : null;
         this.setStatus({
           dhanConnected: !!dhan,
+          broker: msg.brokerConnected ? msg.broker ?? null : null,
           disconnectCode: msg.disconnectCode ?? (dhan ? null : this.status.disconnectCode),
-          message: msg.message ?? (msg.disconnectCode ? DHAN_DISCONNECT_MESSAGES[msg.disconnectCode] ?? null : dhan ? null : this.status.message),
+          message: msg.message ?? brokerReason ?? (msg.disconnectCode ? DHAN_DISCONNECT_MESSAGES[msg.disconnectCode] ?? null : dhan ? null : this.status.message),
         });
         return;
       }
@@ -257,8 +269,12 @@ class MarketWebSocket {
     };
   }
 
-  /** Send Dhan credentials to the proxy when they exist and differ from what was last sent. */
+  /**
+   * Send credentials to the proxy when they differ from what was last sent: the active non-Dhan
+   * broker's keys (its feed, Upstox today) and the Dhan keys, each when present.
+   */
   sendCredentials(force = false): void {
+    this.sendBrokerCredentials(force);
     const creds = getDhanCredentials();
     if (!creds) {
       this.lastCredentialFingerprint = null;
@@ -268,6 +284,20 @@ class MarketWebSocket {
     if (!force && fp === this.lastCredentialFingerprint) return;
     if (this.send({ type: "configure", clientId: creds.clientId, accessToken: creds.accessToken })) {
       this.lastCredentialFingerprint = fp;
+    }
+  }
+
+  private sendBrokerCredentials(force: boolean): void {
+    const broker = activeOtherBroker();
+    if (!broker?.values.accessToken) {
+      if (this.lastBrokerFingerprint && this.send({ type: "unconfigure-broker" })) this.lastBrokerFingerprint = null;
+      return;
+    }
+    const token = broker.values.accessToken;
+    const fp = `${broker.brokerId}:${token.length}:${token.slice(-8)}`;
+    if (!force && fp === this.lastBrokerFingerprint) return;
+    if (this.send({ type: "configure", broker: broker.brokerId, credentials: encodeCredsHeader(broker.values) })) {
+      this.lastBrokerFingerprint = fp;
     }
   }
 
