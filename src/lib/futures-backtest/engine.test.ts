@@ -132,3 +132,78 @@ it("exports trades as CSV", () => {
   expect(csv[0]).toMatch(/^#,Symbol,Side/);
   expect(csv).toHaveLength(r.trades.length + 1);
 });
+
+describe("exits, filters and the split", () => {
+  // Day 1: range 5 (H 110, L 100, C 105). Day 2 opens 106 → buy 108.5, sell 103.5.
+  const day1 = [b("2026-10-26", "09:15", 102, 110, 100, 105), b("2026-10-26", "15:15", 105, 105, 105, 105)];
+  const entryBar = b("2026-10-27", "09:30", 106.5, 110, 106, 109);
+  const open2 = b("2026-10-27", "09:15", 106, 107, 105.5, 106.5);
+  const close2 = b("2026-10-27", "15:15", 104, 104, 104, 104);
+  const run = (day2: Bar[], p: Partial<FuturesBacktestConfig>) => runFuturesBacktest(buildSeries(spot([...day1, ...day2]))!, cfg(p));
+
+  it("a % stop exits from the bar after entry and keeps the day flat", () => {
+    // long at 108.5, 1% stop = 107.415; the next bar trades down to 103 (also through the sell trigger)
+    const r = run([open2, entryBar, b("2026-10-27", "10:00", 108, 108, 103, 104), close2], { stopPct: 1 });
+    expect(r.trades.map((t) => [t.side, t.exitNote])).toEqual([["LONG", "stop"]]);
+    expect(r.trades[0].exitSpot).toBeCloseTo(107.415, 6);
+  });
+
+  it("a % target takes profit at the target price", () => {
+    const r = run([open2, entryBar, b("2026-10-27", "10:00", 109, 112, 108.8, 111), close2], { targetPct: 2 });
+    expect(r.trades[0]).toMatchObject({ side: "LONG", exitNote: "target" });
+    expect(r.trades[0].exitSpot).toBeCloseTo(108.5 * 1.02, 6);
+  });
+
+  it("assumes the stop first when one bar reaches both stop and target", () => {
+    const r = run([open2, entryBar, b("2026-10-27", "10:00", 108.5, 115, 100, 110), close2], { stopPct: 1, targetPct: 2 });
+    expect(r.trades[0].exitNote).toBe("stop");
+  });
+
+  it("with no reversals allowed the opposite trigger only exits", () => {
+    const r = run([open2, entryBar, b("2026-10-27", "10:00", 109, 109, 103, 104), close2], { maxReversals: 0 });
+    expect(r.trades.map((t) => [t.side, t.exitSpot, t.exitNote])).toEqual([["LONG", 103.5, "opposite"]]);
+  });
+
+  it("the trend filter blocks longs while the daily trend is down", () => {
+    const down = Array.from({ length: 8 }, (_, i) => {
+      const d = `2026-10-${String(14 + i).padStart(2, "0")}`;
+      const c = 130 - i * 3;
+      return [b(d, "09:15", c + 1, c + 2, c - 2, c), b(d, "15:15", c, c, c, c)];
+    }).flat();
+    const lastClose = 130 - 7 * 3; // 109
+    const breakout = [b("2026-10-23", "09:15", 109, 109.5, 108.5, 109), b("2026-10-23", "09:30", 109, 125, 109, 124), b("2026-10-23", "15:15", 124, 124, 124, 124)];
+    expect(lastClose).toBe(109);
+    const series = buildSeries(spot([...down, ...breakout]))!;
+    const off = runFuturesBacktest(series, cfg({ trendFilter: "none" }));
+    const on = runFuturesBacktest(series, cfg({ trendFilter: "sar" }));
+    expect(off.trades.some((t) => t.entryDate === "2026-10-23" && t.side === "LONG")).toBe(true);
+    expect(on.trades.some((t) => t.entryDate === "2026-10-23" && t.side === "LONG")).toBe(false);
+  });
+
+  it("splits sessions into the first two-thirds and the last third", () => {
+    const days = Array.from({ length: 9 }, (_, i) => {
+      const d = `2026-10-${String(12 + i).padStart(2, "0")}`;
+      return [b(d, "09:15", 100, 104, 98, 101), b(d, "09:30", 101, 107, 100, 106), b(d, "15:15", 106, 106, 106, 106)];
+    }).flat();
+    const r = runFuturesBacktest(buildSeries(spot(days))!, cfg());
+    expect(r.split).not.toBeNull();
+    expect(r.split!.first.to! < r.split!.last.from!).toBe(true);
+    expect(r.split!.first.stats.trades + r.split!.last.stats.trades).toBe(r.stats.trades);
+    expect(r.split!.first.stats.netPnl + r.split!.last.stats.netPnl).toBeCloseTo(r.stats.netPnl, 6);
+  });
+});
+
+it("daily strategies do not re-enter a stopped direction until the signal changes", () => {
+  const days = Array.from({ length: 60 }, (_, i) => {
+    const d = new Date(Date.parse("2026-01-01T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10);
+    const c = 100 + i + i * i * 0.01;
+    // a deep intraday dip on day 45 (below any entry so far) hits the 1% stop; closes keep trending up
+    const low = i === 45 ? 90 : c - 1;
+    return b(d, "00:00", c - 0.5, c + 1, low, c);
+  });
+  const r = runFuturesBacktest(buildSeries(spot(days, "1d"))!, cfg({ strategy: "macd", stopPct: 1 }));
+  const stopped = r.trades.filter((t) => t.exitNote === "stop");
+  expect(stopped).toHaveLength(1);
+  // still an uptrend after the stop: no new long, so the stop is the last trade
+  expect(r.trades[r.trades.length - 1].exitNote).toBe("stop");
+});

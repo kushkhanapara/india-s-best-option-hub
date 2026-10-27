@@ -20,8 +20,11 @@ import {
   futuresTradesToCsv,
   isIntraday,
   type FuturesBacktestConfig,
+  type FuturesBacktestResult,
   type FuturesTrade,
+  type SplitHalf,
   type StrategyId,
+  type TrendFilter,
 } from "@/lib/futures-backtest/engine";
 import { PERIODS, requestFor, useFuturesBacktest, type BacktestRequest, type PeriodId } from "@/lib/futures-backtest/useFuturesBacktest";
 import { cn } from "@/lib/utils";
@@ -29,7 +32,9 @@ import { cn } from "@/lib/utils";
 const QUICK_SYMBOLS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "HDFCBANK"];
 const EXIT_LABEL: Record<FuturesTrade["exitNote"], string> = {
   reverse: "Reversed",
+  opposite: "Opposite trigger",
   stop: "Stop",
+  target: "Target",
   session: "Session end",
   signal: "Signal flip",
   roll: "Rolled",
@@ -57,6 +62,95 @@ function NumField({ id, label, value, step, min, max, onChange, suffix }: { id: 
         />
         {suffix ? <span className="text-body-sm text-muted-foreground">{suffix}</span> : null}
       </div>
+    </div>
+  );
+}
+
+/** A % field where empty means off. */
+function OptionalPctField({ id, label, value, onChange }: { id: string; label: string; value: number | null; onChange: (v: number | null) => void }) {
+  return (
+    <div className="space-y-1">
+      <Label htmlFor={id}>{label}</Label>
+      <div className="flex items-center gap-1">
+        <Input
+          id={id}
+          type="number"
+          inputMode="decimal"
+          step={0.1}
+          min={0.1}
+          max={20}
+          placeholder="Off"
+          defaultValue={value ?? ""}
+          onChange={(e) => {
+            const raw = e.target.value;
+            const n = Number(raw);
+            if (raw === "") onChange(null);
+            else if (Number.isFinite(n) && n > 0) onChange(Math.min(20, n));
+          }}
+          className="w-20"
+        />
+        <span className="text-body-sm text-muted-foreground">%</span>
+      </div>
+    </div>
+  );
+}
+
+const fmtMoney = (v: number) => (Number.isFinite(v) ? `${v < 0 ? "−" : v > 0 ? "+" : ""}₹${formatNumberIN(Math.abs(v), 0)}` : "—");
+const fmtNum = (v: number, dp = 2) => (Number.isFinite(v) ? (v === Infinity ? "∞" : v.toFixed(dp)) : "—");
+
+/** First two-thirds vs last third, with a plain verdict. */
+function SplitCard({ split }: { split: NonNullable<FuturesBacktestResult["split"]> }) {
+  const halves = [split.first, split.last];
+  const holds = (h: SplitHalf) => h.stats.trades > 0 && h.stats.netPnl > 0 && h.stats.profitFactor > 1;
+  const verdict =
+    holds(split.first) && holds(split.last)
+      ? { tone: "text-bullish", text: "Profitable in both parts after charges. Still check another symbol before trusting it." }
+      : holds(split.first)
+        ? { tone: "text-warning", text: "Worked in the first part but not the last third: likely fitted to the past, not a lasting edge." }
+        : holds(split.last)
+          ? { tone: "text-warning", text: "Only the last third made money: too short a stretch to rely on." }
+          : { tone: "text-bearish", text: "Lost money in both parts after charges." };
+  const rows: Array<{ label: string; get: (h: SplitHalf) => string; tone?: (h: SplitHalf) => string }> = [
+    { label: "Net P&L", get: (h) => fmtMoney(h.stats.netPnl), tone: (h) => (h.stats.netPnl > 0 ? "text-bullish" : h.stats.netPnl < 0 ? "text-bearish" : "") },
+    { label: "Trades", get: (h) => String(h.stats.trades) },
+    { label: "Win rate", get: (h) => (Number.isFinite(h.stats.winRate) ? `${h.stats.winRate.toFixed(0)}%` : "—") },
+    { label: "Profit factor", get: (h) => fmtNum(h.stats.profitFactor) },
+    { label: "Max drawdown", get: (h) => (h.stats.maxDrawdown > 0 ? `−₹${formatNumberIN(h.stats.maxDrawdown, 0)}` : "—") },
+    { label: "Charges", get: (h) => `₹${formatNumberIN(h.stats.charges, 0)}` },
+  ];
+  return (
+    <div className="overflow-hidden rounded-tile border border-separator">
+      <div className="hairline-b flex flex-wrap items-baseline justify-between gap-2 px-4 py-2">
+        <h3 className="text-body font-semibold">Does it hold up? First two-thirds vs last third</h3>
+        <p className={cn("text-body-sm font-medium", verdict.tone)}>{verdict.text}</p>
+      </div>
+      <table className="w-full border-collapse text-body-sm">
+        <thead>
+          <tr className="text-label text-muted-foreground [&>th]:px-4 [&>th]:py-1.5 [&>th]:font-medium">
+            <th className="text-left" />
+            {halves.map((h) => (
+              <th key={h.label} className="text-right">
+                {h.label}
+                <span className="block text-micro font-normal">
+                  {h.from ? formatDateIST(h.from) : ""} – {h.to ? formatDateIST(h.to) : ""}
+                </span>
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="zebra-rows">
+          {rows.map((r) => (
+            <tr key={r.label} className="[&>td]:px-4 [&>td]:py-1">
+              <td className="text-muted-foreground">{r.label}</td>
+              {halves.map((h) => (
+                <td key={h.label} className={cn("text-right font-num tabular-nums", r.tone?.(h))}>
+                  {r.get(h)}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -227,6 +321,40 @@ export function FuturesBacktestPanel() {
           ) : null}
         </div>
         <div className="flex flex-wrap items-end gap-3">
+          <OptionalPctField id={`${id}-stop`} label="Stop-loss" value={cfg.stopPct} onChange={(stopPct) => patch({ stopPct })} />
+          <OptionalPctField id={`${id}-target`} label="Target" value={cfg.targetPct} onChange={(targetPct) => patch({ targetPct })} />
+          <div className="space-y-1">
+            <Label htmlFor={`${id}-trend`}>Daily trend filter</Label>
+            <Select value={cfg.trendFilter} onValueChange={(v) => patch({ trendFilter: v as TrendFilter })}>
+              <SelectTrigger id={`${id}-trend`} className="w-40">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">None</SelectItem>
+                <SelectItem value="sar">With the SAR trend</SelectItem>
+                <SelectItem value="macd">With the MACD trend</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {cfg.strategy === "dual-thrust" ? (
+            <div className="space-y-1">
+              <Label htmlFor={`${id}-rev`}>Reversals a day</Label>
+              <Select value={cfg.maxReversals === null ? "any" : String(cfg.maxReversals)} onValueChange={(v) => patch({ maxReversals: v === "any" ? null : Number(v) })}>
+                <SelectTrigger id={`${id}-rev`} className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any">Unlimited</SelectItem>
+                  <SelectItem value="0">None (exit only)</SelectItem>
+                  <SelectItem value="1">At most 1</SelectItem>
+                  <SelectItem value="2">At most 2</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          ) : null}
+          <p className="pb-1.5 text-body-sm text-muted-foreground">Stop and target are % of the entry price; empty = off. The trend filter only allows trades in the direction of yesterday's daily trend.</p>
+        </div>
+        <div className="flex flex-wrap items-end gap-3">
           <NumField id={`${id}-lots`} label="Lots" value={cfg.lots} step={1} min={1} max={100} onChange={(lots) => patch({ lots: Math.round(lots) })} />
           <NumField id={`${id}-slip`} label="Slippage" value={cfg.slippagePct} step={0.01} min={0} max={1} suffix="% per fill" onChange={(slippagePct) => patch({ slippagePct })} />
           <NumField id={`${id}-cap`} label="Capital ₹" value={cfg.capital} step={50_000} min={10_000} max={100_000_000} onChange={(capital) => patch({ capital })} />
@@ -294,6 +422,7 @@ export function FuturesBacktestPanel() {
             </p>
           ) : null}
           <BacktestSummary stats={r.stats} capital={cfg.capital} />
+          {r.split ? <SplitCard split={r.split} /> : null}
           {r.equity.length > 1 ? <EquityChart points={r.equity} capital={cfg.capital} sample={bt.source === "spot"} /> : null}
           <div className="overflow-hidden rounded-tile border border-separator">
             <TradesList trades={r.trades} />

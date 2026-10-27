@@ -15,6 +15,20 @@
  * touches both Dual Thrust triggers, the one nearer the bar's open is taken first. Charges (brokerage,
  * STT, exchange, SEBI, stamp, GST) come from the dated rate table per fill. Positional trades held over
  * an expiry are rolled at both contracts' closes on the expiry day (two charged fills).
+ *
+ * Optional exits and filters:
+ *  - stopPct / targetPct: % of the entry fill. Checked from the bar after an intraday entry (15-minute
+ *    bars do not say what came first inside the entry bar) and on the entry day for daily strategies
+ *    (the daily high and low come after the open fill). When one bar reaches both, the stop is assumed
+ *    first. After a stop or target, intraday strategies stay flat for the rest of the day; daily ones
+ *    wait for the signal to change before re-entering.
+ *  - trendFilter: longs only while the daily SAR (or MACD) trend is up, shorts only while it is down,
+ *    using completed sessions only (no look-ahead). A filtered-out signal still closes the open side.
+ *  - maxReversals (Dual Thrust): reversals allowed per day; once used up, the opposite trigger only
+ *    exits and the day is over.
+ *
+ * The split compares the first two-thirds of the sessions with the last third: a rule tuned to the
+ * whole period often holds up in the first part only.
  */
 import {
   BROKER_PRESETS,
@@ -29,7 +43,8 @@ import type { BacktestStats, EquityPoint, Trade } from "@/lib/backtest/types";
 import { emaSeries, parabolicSar, type Bar } from "@/lib/futures-screener/signals";
 
 export type StrategyId = "dual-thrust" | "orb" | "sar" | "macd";
-export type ExitNote = "reverse" | "stop" | "session" | "signal" | "roll" | "end";
+export type ExitNote = "reverse" | "opposite" | "stop" | "target" | "session" | "signal" | "roll" | "end";
+export type TrendFilter = "none" | "sar" | "macd";
 
 export const STRATEGIES: ReadonlyArray<{ id: StrategyId; label: string; intraday: boolean; hint: string }> = [
   { id: "dual-thrust", label: "Dual Thrust", intraday: true, hint: "Intraday breakout of open ± k × recent range, reverses on the opposite trigger, flat by the session exit" },
@@ -58,6 +73,13 @@ export interface FuturesBacktestConfig {
   capital: number;
   /** Intraday flat time, minutes after midnight IST (default 15:15). */
   exitMinutes: number;
+  /** Stop-loss, % of the entry fill (null = off). */
+  stopPct: number | null;
+  /** Profit target, % of the entry fill (null = off). */
+  targetPct: number | null;
+  trendFilter: TrendFilter;
+  /** Dual Thrust reversals per day (null = unlimited, 0 = never reverse). */
+  maxReversals: number | null;
 }
 
 export const DEFAULT_FB_CONFIG: Omit<FuturesBacktestConfig, "symbol"> = {
@@ -72,6 +94,10 @@ export const DEFAULT_FB_CONFIG: Omit<FuturesBacktestConfig, "symbol"> = {
   brokerId: "upstox",
   capital: 500_000,
   exitMinutes: 15 * 60 + 15,
+  stopPct: null,
+  targetPct: null,
+  trendFilter: "none",
+  maxReversals: null,
 };
 
 // ── Input series ──
@@ -156,6 +182,13 @@ export interface FuturesTrade extends Trade {
   exitNote: ExitNote;
 }
 
+export interface SplitHalf {
+  label: string;
+  from: string | null;
+  to: string | null;
+  stats: BacktestStats;
+}
+
 export interface FuturesBacktestResult {
   trades: FuturesTrade[];
   equity: EquityPoint[];
@@ -163,6 +196,8 @@ export interface FuturesBacktestResult {
   days: number;
   from: string | null;
   to: string | null;
+  /** First two-thirds of the sessions vs the last third (null with under 6 sessions). */
+  split: { first: SplitHalf; last: SplitHalf } | null;
 }
 
 interface Open {
@@ -200,15 +235,60 @@ function groupDays(bars: readonly SeriesBar[]): Day[] {
   return out;
 }
 
+/** MACD 12/26/9 direction per session close: 1 above the signal line, -1 below, 0 before it exists. */
+function macdDirections(closes: readonly number[]): Array<0 | 1 | -1> {
+  const fast = emaSeries(closes, 12);
+  const slow = emaSeries(closes, 26);
+  const line = closes.map((_, i) => (fast[i] !== null && slow[i] !== null ? fast[i]! - slow[i]! : null));
+  const first = line.findIndex((v) => v !== null);
+  const signal = first === -1 ? [] : emaSeries(line.slice(first) as number[], 9);
+  return closes.map((_, i) => {
+    const m = line[i];
+    const s = first !== -1 && i >= first ? signal[i - first] : null;
+    return m === null || s === null || s === undefined ? 0 : m >= s ? 1 : -1;
+  });
+}
+
+/** Parabolic SAR trend per session close (computed on each prefix, so no look-ahead). */
+function sarDirections(days: readonly Day[]): Array<0 | 1 | -1> {
+  const bars: Bar[] = days.map((d) => [0, d.o, d.h, d.l, d.c, 0]);
+  return days.map((_, i) => {
+    const s = parabolicSar(bars.slice(0, i + 1));
+    return s ? (s.trend === "up" ? 1 : -1) : 0;
+  });
+}
+
+/** Stats for the trades entered in [from, to], with the equity curve restarted at the capital. */
+function halfStats(label: string, trades: FuturesTrade[], equity: EquityPoint[], capital: number, from: string, to: string): SplitHalf {
+  const t = trades.filter((x) => x.entryDate >= from && x.entryDate <= to);
+  const pts = equity.filter((p) => p.date >= from && p.date <= to);
+  const before = equity.filter((p) => p.date < from);
+  const base = before.length ? before[before.length - 1].pnl : 0;
+  const eq = withDrawdown(pts.map((p) => ({ date: p.date, pnl: p.pnl - base, equity: capital + p.pnl - base, inTrade: p.inTrade })));
+  return { label, from, to, stats: computeStats(t, eq, capital) };
+}
+
 export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): FuturesBacktestResult {
   const broker = BROKER_PRESETS.find((b) => b.id === cfg.brokerId) ?? BROKER_PRESETS[0];
   const lots = Math.max(1, Math.round(cfg.lots));
   const slip = Math.max(0, cfg.slippagePct) / 100;
+  const stopFrac = fin(cfg.stopPct) && cfg.stopPct > 0 ? cfg.stopPct / 100 : null;
+  const targetFrac = fin(cfg.targetPct) && cfg.targetPct > 0 ? cfg.targetPct / 100 : null;
+  const maxRev = fin(cfg.maxReversals) && cfg.maxReversals >= 0 ? Math.floor(cfg.maxReversals) : null;
   const trades: FuturesTrade[] = [];
   const days = groupDays(series.bars);
+  const trend: Array<0 | 1 | -1> =
+    cfg.trendFilter === "sar" ? sarDirections(days) : cfg.trendFilter === "macd" ? macdDirections(days.map((d) => d.c)) : days.map(() => 0);
   let realised = 0;
   let pos: Open | null = null;
   const equityRaw: Array<Omit<EquityPoint, "drawdown" | "drawdownPct">> = [];
+
+  /** May a new position open in `dir`, given long-only and the trend as of session `trendIdx`? */
+  const allowed = (dir: 1 | -1, trendIdx: number) => {
+    if (cfg.longOnly && dir === -1) return false;
+    if (cfg.trendFilter === "none") return true;
+    return trendIdx >= 0 && trend[trendIdx] === dir;
+  };
 
   const fillPrice = (price: number, buying: boolean) => price * (buying ? 1 + slip : 1 - slip);
 
@@ -255,13 +335,30 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       charges,
       net: gross - charges,
       daysHeld: Math.max(0, days.findIndex((d) => d.date === b.date) - days.findIndex((d) => d.date === p.date)),
-      reason: note === "session" ? "time" : note === "roll" ? "expiry" : note === "end" ? "end" : "stop",
+      reason: note === "session" ? "time" : note === "roll" ? "expiry" : note === "end" ? "end" : note === "target" ? "target" : "stop",
       mae: p.mae,
       mfe: p.mfe,
       modelFills: 0,
       side: p.dir === 1 ? "LONG" : "SHORT",
       exitNote: note,
     });
+  };
+
+  /** Stop / target on bar `b` (stop first when both are reached). True when the position was closed. */
+  const checkExits = (b: { t: number; date: string; o: number; h: number; l: number }): boolean => {
+    const p = pos as Open | null;
+    if (!p || (stopFrac === null && targetFrac === null)) return false;
+    const stop = stopFrac === null ? null : p.entry * (1 - p.dir * stopFrac);
+    const target = targetFrac === null ? null : p.entry * (1 + p.dir * targetFrac);
+    if (stop !== null && (p.dir === 1 ? b.l <= stop : b.h >= stop)) {
+      close(p.dir === 1 ? Math.min(b.o, stop) : Math.max(b.o, stop), b, "stop");
+      return true;
+    }
+    if (target !== null && (p.dir === 1 ? b.h >= target : b.l <= target)) {
+      close(p.dir === 1 ? Math.max(b.o, target) : Math.min(b.o, target), b, "target");
+      return true;
+    }
+    return false;
   };
 
   const mark = (price: number) => {
@@ -284,26 +381,41 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       const bars = d.bars;
       const exitIdx = bars.findIndex((b) => b.minutes >= cfg.exitMinutes);
       const tradeBars = exitIdx === -1 ? bars : bars.slice(0, exitIdx);
+      // The trend filter reads completed sessions only.
+      const can = (dir: 1 | -1) => allowed(dir, i - 1);
+      let dayDone = false;
       if (cfg.strategy === "dual-thrust" && i >= cfg.lookback) {
         const w = days.slice(i - cfg.lookback, i);
         const range = Math.max(Math.max(...w.map((x) => x.h)) - Math.min(...w.map((x) => x.c)), Math.max(...w.map((x) => x.c)) - Math.min(...w.map((x) => x.l)));
         const buy = d.o + cfg.k1 * range;
         const sell = d.o - cfg.k2 * range;
+        let reversals = 0;
         if (range > 0) {
           for (const b of tradeBars) {
-            const hitBuy = b.h >= buy;
-            const hitSell = b.l <= sell;
-            const order: Array<"buy" | "sell"> = hitBuy && hitSell ? (Math.abs(b.o - buy) <= Math.abs(b.o - sell) ? ["buy", "sell"] : ["sell", "buy"]) : hitBuy ? ["buy"] : hitSell ? ["sell"] : [];
-            for (const side of order) {
-              const cur = pos as Open | null;
-              if (side === "buy" && (!cur || cur.dir === -1)) {
-                const px = Math.max(b.o, buy);
-                if (cur) close(px, b, "reverse");
-                open(1, px, b);
-              } else if (side === "sell" && (!cur || cur.dir === 1)) {
-                const px = Math.min(b.o, sell);
-                if (cur) close(px, b, "reverse");
-                if (!cfg.longOnly) open(-1, px, b);
+            const held = pos as Open | null;
+            if (held && held.t < b.t && checkExits(b)) dayDone = true;
+            if (!dayDone) {
+              const hitBuy = b.h >= buy;
+              const hitSell = b.l <= sell;
+              const order: Array<1 | -1> = hitBuy && hitSell ? (Math.abs(b.o - buy) <= Math.abs(b.o - sell) ? [1, -1] : [-1, 1]) : hitBuy ? [1] : hitSell ? [-1] : [];
+              for (const dir of order) {
+                const cur = pos as Open | null;
+                if (cur?.dir === dir) continue;
+                const px = dir === 1 ? Math.max(b.o, buy) : Math.min(b.o, sell);
+                if (cur) {
+                  const capped = maxRev !== null && reversals >= maxRev;
+                  if (capped || !can(dir)) {
+                    close(px, b, "opposite");
+                    if (capped) {
+                      dayDone = true;
+                      break;
+                    }
+                    continue;
+                  }
+                  close(px, b, "reverse");
+                  reversals += 1;
+                }
+                if (can(dir)) open(dir, px, b);
               }
             }
             mark(b.c);
@@ -320,13 +432,16 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
             if (b.minutes < rangeEnd) continue;
             const cur = pos as Open | null;
             if (cur) {
-              if (cur.dir === 1 && b.l <= lo) close(Math.min(b.o, lo), b, "stop");
-              else if (cur.dir === -1 && b.h >= hi) close(Math.max(b.o, hi), b, "stop");
+              // Percentage stop / target first, then the range stop.
+              if (!(cur.t < b.t && checkExits(b))) {
+                if (cur.dir === 1 && b.l <= lo) close(Math.min(b.o, lo), b, "stop");
+                else if (cur.dir === -1 && b.h >= hi) close(Math.max(b.o, hi), b, "stop");
+              }
             } else if (!traded) {
-              if (b.h > hi) {
+              if (b.h > hi && can(1)) {
                 open(1, Math.max(b.o, hi), b);
                 traded = true;
-              } else if (b.l < lo && !cfg.longOnly) {
+              } else if (b.l < lo && can(-1)) {
                 open(-1, Math.min(b.o, lo), b);
                 traded = true;
               }
@@ -344,14 +459,10 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     }
   } else {
     // Daily signals: computed on the close, acted on at the next session's open.
-    const closes = days.map((d) => d.c);
-    const fast = emaSeries(closes, 12);
-    const slow = emaSeries(closes, 26);
-    const macdLine = closes.map((_, i) => (fast[i] !== null && slow[i] !== null ? fast[i]! - slow[i]! : null));
-    const firstMacd = macdLine.findIndex((v) => v !== null);
-    const signalLine = firstMacd === -1 ? [] : emaSeries(macdLine.slice(firstMacd) as number[], 9);
-    const dailyBars: Bar[] = days.map((d) => [0, d.o, d.h, d.l, d.c, 0]);
+    const own: Array<0 | 1 | -1> = cfg.strategy === "sar" ? sarDirections(days) : macdDirections(days.map((d) => d.c));
     let wanted: 0 | 1 | -1 = 0;
+    /** Direction stopped out or taken profit in; not re-entered until the signal changes. */
+    let blocked: 0 | 1 | -1 = 0;
     for (let i = 0; i < days.length; i++) {
       const d = days[i];
       const first = d.bars[0];
@@ -361,26 +472,24 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
         const prevDay = days[i - 1];
         const rollIn = series.segments[first.seg]?.rollInClose ?? first.o;
         const dir = p.dir;
-        close(prevDay.c, { t: prevDay.bars[prevDay.bars.length - 1].t, date: prevDay.date }, "roll");
-        open(dir, rollIn, { t: prevDay.bars[prevDay.bars.length - 1].t, date: prevDay.date, seg: first.seg });
+        const at = { t: prevDay.bars[prevDay.bars.length - 1].t, date: prevDay.date };
+        close(prevDay.c, at, "roll");
+        open(dir, rollIn, { ...at, seg: first.seg });
       }
+      if (blocked !== 0 && wanted !== blocked) blocked = 0;
+      const target: 0 | 1 | -1 = wanted === blocked ? 0 : wanted;
       const cur = pos as Open | null;
-      if (wanted !== (cur?.dir ?? 0)) {
+      if (target !== (cur?.dir ?? 0)) {
         if (cur) close(first.o, first, "signal");
-        if (wanted !== 0) open(wanted, first.o, first);
+        if (target !== 0) open(target, first.o, first);
       }
+      // Stop / target against today's range (the open fill came first).
+      const held = pos as Open | null;
+      if (held && checkExits({ t: first.t, date: d.date, o: d.o, h: d.h, l: d.l })) blocked = held.dir;
       record(d);
       // Signal for tomorrow from today's close.
-      let dir: 0 | 1 | -1 = 0;
-      if (cfg.strategy === "sar") {
-        const s = parabolicSar(dailyBars.slice(0, i + 1));
-        dir = s ? (s.trend === "up" ? 1 : -1) : 0;
-      } else {
-        const sig = i >= firstMacd && firstMacd !== -1 ? signalLine[i - firstMacd] : null;
-        const m = macdLine[i];
-        dir = sig !== null && sig !== undefined && m !== null ? (m >= sig ? 1 : -1) : 0;
-      }
-      wanted = cfg.longOnly && dir === -1 ? 0 : dir;
+      const dir = own[i];
+      wanted = dir !== 0 && allowed(dir, i) ? dir : 0;
     }
     const last = days[days.length - 1];
     if (pos && last) {
@@ -390,6 +499,14 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
   }
 
   const equity = withDrawdown(equityRaw);
+  let split: FuturesBacktestResult["split"] = null;
+  if (days.length >= 6) {
+    const cut = Math.floor((days.length * 2) / 3);
+    split = {
+      first: halfStats("First two-thirds", trades, equity, cfg.capital, days[0].date, days[cut - 1].date),
+      last: halfStats("Last third", trades, equity, cfg.capital, days[cut].date, days[days.length - 1].date),
+    };
+  }
   return {
     trades,
     equity,
@@ -397,6 +514,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     days: days.length,
     from: days[0]?.date ?? null,
     to: days[days.length - 1]?.date ?? null,
+    split,
   };
 }
 
