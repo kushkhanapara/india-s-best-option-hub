@@ -19,7 +19,7 @@
  */
 
 import { BrokerInputError } from "./contract.mjs";
-import { PLAN_REQUIRED_CODE, upstoxFetch } from "./upstoxClient.mjs";
+import { CANDLE_TIMEOUT_MS, PLAN_REQUIRED_CODE, upstoxFetch } from "./upstoxClient.mjs";
 import { fetchHistorical } from "./upstoxData.mjs";
 import { futuresByUnderlying, underlyingKey } from "./upstoxInstruments.mjs";
 
@@ -58,13 +58,23 @@ function rowsFromRaw(raw) {
   return out;
 }
 
+/** Run a candle request, retrying once when Upstox was slow (a timeout), which large 1–5 minute ranges sometimes are. */
+async function retryOnTimeout(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e?.code !== "UPSTREAM_TIMEOUT") throw e;
+    return fn();
+  }
+}
+
 const sortDedupe = (rows) => [...new Map(rows.map((r) => [r[0], r])).values()].sort((a, b) => a[0] - b[0]);
 
 async function listedCandles(creds, token, interval, from, to) {
   const rows = [];
   const step = interval === "1d" ? 3650 : CHUNK_DAYS;
   for (const [f, t] of dateChunks(from, to, step)) {
-    const r = await fetchHistorical(creds, { instrument: { token }, interval, from: f, to: t });
+    const r = await retryOnTimeout(() => fetchHistorical(creds, { instrument: { token }, interval, from: f, to: t }));
     rows.push(...toRows(r.data ?? []));
   }
   return sortDedupe(rows);
@@ -73,7 +83,9 @@ async function listedCandles(creds, token, interval, from, to) {
 async function expiredCandles(creds, key, interval, from, to) {
   const rows = [];
   for (const [f, t] of dateChunks(from, to, interval === "1d" ? 3650 : CHUNK_DAYS)) {
-    const body = await upstoxFetch(`/v2/expired-instruments/historical-candle/${encodeURIComponent(key)}/${EXPIRED_INTERVAL[interval]}/${t}/${f}`, creds);
+    const body = await retryOnTimeout(() =>
+      upstoxFetch(`/v2/expired-instruments/historical-candle/${encodeURIComponent(key)}/${EXPIRED_INTERVAL[interval]}/${t}/${f}`, creds, { timeoutMs: CANDLE_TIMEOUT_MS }),
+    );
     rows.push(...rowsFromRaw(body.data?.candles));
   }
   return sortDedupe(rows);

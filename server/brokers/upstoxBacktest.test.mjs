@@ -77,4 +77,23 @@ describe("fetchFuturesBacktestData", () => {
     await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "15m", from: "2024-01-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/At most/);
     await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "1d", from: "2026-03-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/from ≤ to/);
   });
+
+  it("retries a candle request once when Upstox times out", async () => {
+    const stub = createFetchStub([
+      { method: "GET", url: UPSTOX_MASTER_URL, text: JSON.stringify(MASTER) },
+      { method: "GET", urlPattern: "/v2/expired-instruments/expiries", status: 401, json: { status: "error", errors: [{ errorCode: "UDAPI1149", message: "Plus only" }] } },
+      { method: "GET", urlPattern: "/v3/historical-candle/NSE_INDEX%7CNifty%2050/days/1/", json: ok([candle("2026-10-26", 25000)]) },
+    ]);
+    let timedOut = 0;
+    globalThis.fetch = async (input, init) => {
+      if (String(input).includes("/days/1/2026-10-27/2026-10-01") && timedOut === 0) {
+        timedOut += 1;
+        throw new DOMException("slow", "TimeoutError");
+      }
+      return stub.fetch(input, init);
+    };
+    const r = await fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "1d", from: "2026-10-01", to: "2026-10-27" }, { now: NOW });
+    expect(timedOut).toBe(1);
+    expect(r.data.segments[0].bars.map((x) => x[4])).toEqual([25000]);
+  });
 });

@@ -32,11 +32,15 @@ const istMinutes = (ms) => {
 };
 
 const dailyCache = new Map(); // `${token}:${day}` -> bars
+const prevOiCache = new Map(); // `${token}:${day}` -> OI at the last completed session's close (or null)
 const openingCache = new Map(); // `${token}:${day}` -> { bars, at, complete }
+let warming = null;
 
 export function resetUpstoxSignalCache() {
   dailyCache.clear();
+  prevOiCache.clear();
   openingCache.clear();
+  warming = null;
 }
 
 /** Upstox candle rows (newest first) -> [epochSec, o, h, l, c, v] ascending. */
@@ -57,9 +61,36 @@ async function dailyBars(creds, token, today, now) {
   const to = istDay(now - 86_400_000);
   const from = istDay(now - DAILY_LOOKBACK_DAYS * 86_400_000);
   const body = await upstoxFetch(`/v3/historical-candle/${encodeURIComponent(token)}/days/1/${to}/${from}`, creds);
-  const bars = toBars(body.data?.candles).filter((b) => istDay(b[0] * 1000) < today);
+  const raw = (body.data?.candles ?? []).filter((c) => istDay(Date.parse(String(c?.[0]))) < today);
+  const bars = toBars(raw);
+  // Candles are newest first; index 6 is the open interest at that session's close.
+  const lastOi = Number(raw[0]?.[6]);
+  prevOiCache.set(key, lastOi > 0 ? lastOi : null);
   dailyCache.set(key, bars);
   return bars;
+}
+
+/** Previous session's closing OI for a contract, when its daily candles are cached for today (else undefined). */
+export function cachedPreviousOi(token, now = Date.now()) {
+  const key = `${token}:${istDay(now)}`;
+  return prevOiCache.has(key) ? prevOiCache.get(key) : undefined;
+}
+
+/**
+ * Fetch (in the background, paced like the Signals tab) the daily candles of contracts whose previous OI is
+ * not cached yet. One warm-up runs at a time; failures are ignored (the caller falls back).
+ */
+export function warmPreviousOi(creds, tokens, now = Date.now()) {
+  if (warming) return warming;
+  const today = istDay(now);
+  const missing = tokens.filter((t) => !prevOiCache.has(`${t}:${today}`));
+  if (missing.length === 0) return Promise.resolve();
+  warming = batchWithDelay(missing, 8, 1000, (chunk) => Promise.all(chunk.map((t) => dailyBars(creds, t, today, now).catch(() => null))))
+    .catch(() => undefined)
+    .finally(() => {
+      warming = null;
+    });
+  return warming;
 }
 
 async function openingBars(creds, token, today, now) {

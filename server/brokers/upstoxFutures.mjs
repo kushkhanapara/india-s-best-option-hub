@@ -9,14 +9,15 @@
  * (vs the previous close), volume, oi, ohlc and depth. ~210 underlyings x 3 series + spots is ~850 keys,
  * so one snapshot costs 2 calls.
  *
- * The quote carries no previous-day OI, so OI change uses the last OI this proxy saw on an earlier day
- * (dailySnapshotStore, overwritten through the day so the stored value ends as the closing OI). Until a
- * prior day has been recorded, prevOi is null and the screener shows "—" rather than a guess.
+ * The quote carries no previous-day OI. For the near month it comes from the contract's last daily candle
+ * (index 6 = closing OI), fetched in the background and cached for the day; otherwise from the last OI this
+ * proxy saw on an earlier day (dailySnapshotStore). With neither, prevOi is null and the screener shows "—".
  */
 
 import { classifyBuildup, computeBasis } from "../lib/futuresUtils.mjs";
 import { getPreviousValue, recordLatestSnapshot } from "../lib/dailySnapshotStore.mjs";
 import { quotesByKey } from "./upstoxData.mjs";
+import { cachedPreviousOi, warmPreviousOi } from "./upstoxSignals.mjs";
 import { futuresByUnderlying, INDEX_KEYS, stockKeyMap } from "./upstoxInstruments.mjs";
 
 const OI_NAMESPACE = "upstoxFutOI";
@@ -28,7 +29,9 @@ function contractRow(c, q) {
   const net = fin(q?.net_change);
   const prevClose = ltp !== null && net !== null ? Math.round((ltp - net) * 100) / 100 : null;
   const oi = fin(q?.oi);
-  const prevOi = getPreviousValue(OI_NAMESPACE, c.token);
+  // Previous session's closing OI from the contract's daily candle; the proxy's own record until that is cached.
+  const fromCandle = cachedPreviousOi(c.token);
+  const prevOi = fromCandle ?? getPreviousValue(OI_NAMESPACE, c.token);
   if (oi !== null && oi > 0) recordLatestSnapshot(OI_NAMESPACE, c.token, oi);
   const chgPct = pct(ltp, prevClose);
   const oiChgPct = pct(oi, prevOi);
@@ -69,6 +72,9 @@ export async function fetchFuturesSnapshot(creds) {
     for (const c of p.contracts) keys.push(c.token);
   }
   const quotes = await quotesByKey(creds, keys);
+  // Near-month previous OI comes from daily candles (shared with the Signals tab cache); fetch any missing ones
+  // in the background so OI % fills in within a minute even on the proxy's first day.
+  warmPreviousOi(creds, plan.map((p) => p.contracts[0]?.token).filter(Boolean));
   const rows = [];
   for (const p of plan) {
     const contracts = p.contracts.map((c) => contractRow(c, quotes.get(c.token)));

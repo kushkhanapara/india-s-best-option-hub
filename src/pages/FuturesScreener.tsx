@@ -409,8 +409,9 @@ export default function FuturesScreener() {
 
       <p className="hairline-t pt-3 text-body-sm text-muted-foreground">
         Data for education and research. Not investment advice. Live rows come from Upstox market quotes through your
-        local proxy (OI in quantity); end-of-day rows from the NSE F&amp;O bhavcopy (OI in contracts). OI change needs
-        the previous session's OI, so it shows “—” until the proxy has seen one. Signal rules adapted from
+        local proxy (OI in quantity); end-of-day rows from the NSE F&amp;O bhavcopy (OI in contracts). Live OI change
+        compares with the previous session's closing OI from each contract's daily candle (filled in within about a
+        minute of opening the page). Signal rules adapted from
         je-suis-tm/quant-trading (Apache-2.0); they are textbook rules, not a tested edge.
       </p>
     </div>

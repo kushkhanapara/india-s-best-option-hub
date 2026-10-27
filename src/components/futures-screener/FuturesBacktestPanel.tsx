@@ -1,6 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { Download, FlaskConical, Play } from "lucide-react";
+import { Download, FlaskConical, Play, Square } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -40,6 +40,9 @@ import {
   type BacktestRequest,
   type PeriodId,
 } from "@/lib/futures-backtest/useFuturesBacktest";
+import { useFuturesBatch } from "@/lib/futures-backtest/useFuturesBatch";
+import { MAX_BATCH_SYMBOLS, UNIVERSES, parseSymbolList, type UniverseId } from "@/lib/futures-backtest/batch";
+import { BatchResultsTable } from "./BatchResultsTable";
 import { cn } from "@/lib/utils";
 
 const QUICK_SYMBOLS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "HDFCBANK"];
@@ -300,11 +303,27 @@ export function FuturesBacktestPanel() {
   const [cfg, setCfg] = useState<FuturesBacktestConfig>({ ...DEFAULT_FB_CONFIG, symbol: "NIFTY" });
   const [request, setRequest] = useState<BacktestRequest | null>(null);
   const [runId, setRunId] = useState(0);
+  const [mode, setMode] = useState<"single" | "batch">("single");
+  const [universe, setUniverse] = useState<UniverseId>("both");
+  const [customText, setCustomText] = useState("NIFTY, BANKNIFTY, RELIANCE, HDFCBANK, ICICIBANK, INFY, TCS, SBIN");
   const patch = (p: Partial<FuturesBacktestConfig>) => setCfg((c) => ({ ...c, ...p }));
   const intraday = isIntraday(cfg.strategy);
   const periods = PERIODS.filter((p) => (intraday ? !("dailyOnly" in p) : true));
 
   const bt = useFuturesBacktest(request, cfg, runId);
+  const batch = useFuturesBatch(cfg);
+  const batchSymbols =
+    universe === "custom"
+      ? parseSymbolList(customText)
+      : [...(UNIVERSES.find((u) => u.id === universe)?.symbols ?? [])];
+  const runBatch = () => batch.run(batchSymbols, cfg.strategy, period, barSize);
+  const openSymbol = (symbol: string) => {
+    setMode("single");
+    setSymbolInput(symbol);
+    setCfg((c) => ({ ...c, symbol }));
+    setRequest(requestFor(symbol, cfg.strategy, period, barSize));
+    setRunId((n) => n + 1);
+  };
   const symbolOk = /^[A-Z0-9&-]{1,20}$/.test(symbolInput.trim().toUpperCase());
 
   const run = () => {
@@ -340,31 +359,72 @@ export function FuturesBacktestPanel() {
   return (
     <div>
       <div className="hairline-b space-y-3 px-4 py-3">
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-sym`}>Symbol</Label>
-            <Input
-              id={`${id}-sym`}
-              value={symbolInput}
-              onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
-              className="w-32"
-              aria-invalid={!symbolOk}
-            />
-          </div>
-          <div className="flex flex-wrap gap-1 pb-0.5">
-            {QUICK_SYMBOLS.map((s) => (
-              <Button
-                key={s}
-                type="button"
+        <ToggleGroup
+          type="single"
+          size="sm"
+          value={mode}
+          onValueChange={(v) => v && setMode(v as "single" | "batch")}
+          aria-label="Backtest mode"
+        >
+          <ToggleGroupItem value="single">One symbol</ToggleGroupItem>
+          <ToggleGroupItem value="batch">Many symbols</ToggleGroupItem>
+        </ToggleGroup>
+        {mode === "batch" ? (
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1">
+              <span className="text-body-sm font-medium">Futures to test</span>
+              <ToggleGroup
+                type="single"
                 size="sm"
-                variant={symbolInput === s ? "secondary" : "ghost"}
-                onClick={() => setSymbolInput(s)}
+                value={universe}
+                onValueChange={(v) => v && setUniverse(v as UniverseId)}
+                aria-label="Symbols to test"
               >
-                {s}
-              </Button>
-            ))}
+                {UNIVERSES.map((u) => (
+                  <ToggleGroupItem key={u.id} value={u.id}>
+                    {u.label}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            </div>
+            {universe === "custom" ? (
+              <div className="min-w-[260px] flex-1 space-y-1">
+                <Label htmlFor={`${id}-list`}>Symbols (comma or space separated, up to {MAX_BATCH_SYMBOLS})</Label>
+                <Input id={`${id}-list`} value={customText} onChange={(e) => setCustomText(e.target.value)} />
+              </div>
+            ) : null}
+            {/* Keyed so React replaces the line on every change: extensions that turn tickers into links can otherwise leave stale names behind. */}
+            <p key={batchSymbols.join(",")} className="pb-1.5 text-body-sm text-muted-foreground" translate="no">
+              {`${batchSymbols.length} symbols: ${batchSymbols.join(", ")}`}
+            </p>
           </div>
-        </div>
+        ) : (
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1">
+              <Label htmlFor={`${id}-sym`}>Symbol</Label>
+              <Input
+                id={`${id}-sym`}
+                value={symbolInput}
+                onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
+                className="w-32"
+                aria-invalid={!symbolOk}
+              />
+            </div>
+            <div className="flex flex-wrap gap-1 pb-0.5">
+              {QUICK_SYMBOLS.map((s) => (
+                <Button
+                  key={s}
+                  type="button"
+                  size="sm"
+                  variant={symbolInput === s ? "secondary" : "ghost"}
+                  onClick={() => setSymbolInput(s)}
+                >
+                  {s}
+                </Button>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1">
             <Label htmlFor={`${id}-strat`}>Strategy</Label>
@@ -563,10 +623,24 @@ export function FuturesBacktestPanel() {
             <Switch id={`${id}-long`} checked={cfg.longOnly} onCheckedChange={(longOnly) => patch({ longOnly })} />
             <Label htmlFor={`${id}-long`}>Long only</Label>
           </div>
-          <Button onClick={run} disabled={!symbolOk || bt.isLoading} className="ml-auto">
-            <Play aria-hidden="true" />
-            {bt.isLoading ? "Loading candles…" : request ? "Run again" : "Run backtest"}
-          </Button>
+          {mode === "batch" ? (
+            batch.progress.running ? (
+              <Button variant="outline" onClick={batch.stop} className="ml-auto">
+                <Square aria-hidden="true" />
+                Stop
+              </Button>
+            ) : (
+              <Button onClick={runBatch} disabled={batchSymbols.length === 0} className="ml-auto">
+                <Play aria-hidden="true" />
+                Run on {batchSymbols.length} symbols
+              </Button>
+            )
+          ) : (
+            <Button onClick={run} disabled={!symbolOk || bt.isLoading} className="ml-auto">
+              <Play aria-hidden="true" />
+              {bt.isLoading ? "Loading candles…" : request ? "Run again" : "Run backtest"}
+            </Button>
+          )}
         </div>
         <p className="text-body-sm text-muted-foreground">
           {STRATEGIES.find((s) => s.id === cfg.strategy)?.hint}. Parameter changes re-run instantly on the loaded
@@ -574,7 +648,40 @@ export function FuturesBacktestPanel() {
         </p>
       </div>
 
-      {request === null ? (
+      {mode === "batch" ? (
+        <div className="space-y-3 p-4">
+          {batch.progress.running ? (
+            <p className="text-body-sm text-muted-foreground" role="status">
+              Loading {batch.progress.current} ({batch.progress.done + 1} of {batch.progress.total}). Symbols load one
+              at a time to stay within Upstox's rate limits; results appear as they arrive.
+            </p>
+          ) : null}
+          {batch.failures.length > 0 ? (
+            <p className="text-body-sm text-warning">
+              No data for {batch.failures.map((x) => x.symbol).join(", ")} ({batch.failures[0].reason}).
+            </p>
+          ) : null}
+          {batch.rows.length > 0 && batch.interval !== null && batch.interval !== (intraday ? barSize : "1d") ? (
+            <EmptyState
+              title="Press Run again"
+              body="The strategy type or bar size changed since this run (daily and intraday strategies need different candles), so these results no longer match the settings."
+            />
+          ) : batch.rows.length > 0 ? (
+            <>
+              <BatchResultsTable rows={batch.rows} onOpen={openSymbol} />
+              <p className="text-body-sm text-muted-foreground">
+                Every symbol uses the settings above; changing them re-ranks instantly. Select a row to open its equity
+                curve and trades. A rule worth trading should hold up on several symbols, not one.
+              </p>
+            </>
+          ) : !batch.progress.running ? (
+            <EmptyState
+              title="Test one setup across many futures"
+              body="Pick the futures, set the strategy and exits above, then run. You get one row per symbol with net P&L after charges and whether it holds up in both parts of the period."
+            />
+          ) : null}
+        </div>
+      ) : request === null ? (
         <EmptyState
           title="Pick a symbol and strategy, then run"
           body="Intraday strategies use 1, 3, 5 or 15-minute candles (1-minute up to 6 months, the others up to a year); daily strategies use daily candles (up to 5 years). Smaller bars measure the opening range and stops more precisely."

@@ -15,6 +15,7 @@ vi.mock("../lib/dailySnapshotStore.mjs", () => ({
 const { createFetchStub } = await import("./contractHarness.mjs");
 const { resetUpstoxInstrumentCache, underlyingKey, UPSTOX_MASTER_URL } = await import("./upstoxInstruments.mjs");
 const { fetchFuturesSnapshot } = await import("./upstoxFutures.mjs");
+const { resetUpstoxSignalCache, warmPreviousOi } = await import("./upstoxSignals.mjs");
 
 const creds = { accessToken: "dummy.upstox.token" };
 const realFetch = globalThis.fetch;
@@ -46,6 +47,7 @@ async function withFetch(responses, fn) {
 
 beforeEach(() => {
   resetUpstoxInstrumentCache();
+  resetUpstoxSignalCache();
   prevOi.clear();
 });
 afterEach(() => {
@@ -97,5 +99,30 @@ describe("upstox fetchFuturesSnapshot", () => {
     const nifty = value.data.rows.find((r) => r.symbol === "NIFTY");
     expect(nifty).toMatchObject({ kind: "FUTIDX", spot: 25000 });
     expect(nifty.contracts.map((c) => c.token)).toEqual(["NSE_FO|2001"]);
+  });
+
+  it("takes the previous OI from the contract's daily candle once it is cached", async () => {
+    const quotes = {
+      method: "GET",
+      urlPattern: "^https://api\\.upstox\\.com/v2/market-quote/quotes\\?",
+      json: { status: "success", data: { "NSE_FO:NIFTY": quote("NSE_FO|2001", 25100, -40, { oi: 2_200_000 }) } },
+    };
+    const day = new Date(Date.now() - 86_400_000 + 5.5 * 3600_000).toISOString().slice(0, 10);
+    const candles = {
+      method: "GET",
+      urlPattern: "/v3/historical-candle/NSE_FO%7C2001/days/1/",
+      json: { status: "success", data: { candles: [[`${day}T00:00:00+05:30`, 25000, 25200, 24900, 25140, 1000, 2_000_000]] } },
+    };
+    const empty = { method: "GET", urlPattern: "/v3/historical-candle/", json: { status: "success", data: { candles: [] } } };
+    globalThis.fetch = createFetchStub([masterResponse, quotes, candles, empty]).fetch;
+    try {
+      const first = await fetchFuturesSnapshot(creds);
+      expect(first.data.rows.find((r) => r.symbol === "NIFTY").contracts[0].oiChgPct).toBeNull();
+      await warmPreviousOi(creds, ["NSE_FO|2001"]);
+      const second = await fetchFuturesSnapshot(creds);
+      expect(second.data.rows.find((r) => r.symbol === "NIFTY").contracts[0]).toMatchObject({ prevOi: 2_000_000, oiChgPct: 10, buildup: "Short Buildup" });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });
