@@ -24,6 +24,8 @@
  *    wait for the signal to change before re-entering.
  *  - trendFilter: longs only while the daily SAR (or MACD) trend is up, shorts only while it is down,
  *    using completed sessions only (no look-ahead). A filtered-out signal still closes the open side.
+ *    The trend filter and the SAR / MACD strategies read the underlying's daily bars, which the data
+ *    carries from ~120 days before the range, so they signal from the first day (and see no roll jumps).
  *  - maxReversals (Dual Thrust): reversals allowed per day; once used up, the opposite trigger only
  *    exits and the day is over.
  *
@@ -45,6 +47,16 @@ import { emaSeries, parabolicSar, type Bar } from "@/lib/futures-screener/signal
 export type StrategyId = "dual-thrust" | "orb" | "sar" | "macd";
 export type ExitNote = "reverse" | "opposite" | "stop" | "target" | "session" | "signal" | "roll" | "end";
 export type TrendFilter = "none" | "sar" | "macd";
+
+export type BarInterval = "1m" | "3m" | "5m" | "15m" | "1d";
+/** Intraday bar sizes the backtester offers (Upstox serves 1–15 minute bars back to January 2022). */
+export const BAR_INTERVALS: ReadonlyArray<{ id: BarInterval; label: string; maxDays: number }> = [
+  { id: "1m", label: "1-minute", maxDays: 186 },
+  { id: "3m", label: "3-minute", maxDays: 370 },
+  { id: "5m", label: "5-minute", maxDays: 370 },
+  { id: "15m", label: "15-minute", maxDays: 370 },
+  { id: "1d", label: "daily", maxDays: 1830 },
+];
 
 export const STRATEGIES: ReadonlyArray<{ id: StrategyId; label: string; intraday: boolean; hint: string }> = [
   { id: "dual-thrust", label: "Dual Thrust", intraday: true, hint: "Intraday breakout of open ± k × recent range, reverses on the opposite trigger, flat by the session exit" },
@@ -112,10 +124,12 @@ export interface SegmentDTO {
 
 export interface BacktestDataDTO {
   symbol?: string;
-  interval?: "15m" | "1d";
+  interval?: BarInterval;
   source?: "futures" | "spot";
   reason?: string;
   segments?: SegmentDTO[];
+  /** Daily bars of the underlying from ~120 days before the range: trend filter and daily signals. */
+  signalDaily?: Bar[] | null;
 }
 
 interface SeriesBar {
@@ -129,6 +143,14 @@ interface SeriesBar {
   seg: number;
 }
 
+interface OhlcDay {
+  date: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+}
+
 interface Segment {
   expiry: string | null;
   lotSize: number;
@@ -139,9 +161,11 @@ interface Segment {
 export interface Series {
   symbol: string;
   source: "futures" | "spot";
-  interval: "15m" | "1d";
+  interval: BarInterval;
   bars: SeriesBar[];
   segments: Segment[];
+  /** Underlying daily bars incl. warm-up before the first traded day (null: indicators use the traded days). */
+  signalDays: OhlcDay[] | null;
 }
 
 const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -172,7 +196,19 @@ export function buildSeries(dto: BacktestDataDTO | null | undefined): Series | n
     }
   }
   if (bars.length === 0) return null;
-  return { symbol, source: dto.source === "futures" ? "futures" : "spot", interval: dto.interval === "1d" ? "1d" : "15m", bars, segments };
+  const signalDays = (dto.signalDaily ?? [])
+    .filter((b) => Array.isArray(b) && b.slice(0, 5).every(fin) && b[4] > 0)
+    .map((b) => ({ date: dayOf(b[0]), o: b[1], h: b[2], l: b[3], c: b[4] }))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    .filter((d, i, a) => i === 0 || d.date !== a[i - 1].date);
+  return {
+    symbol,
+    source: dto.source === "futures" ? "futures" : "spot",
+    interval: BAR_INTERVALS.some((x) => x.id === dto.interval) ? dto.interval! : "15m",
+    bars,
+    segments,
+    signalDays: signalDays.length > 0 ? signalDays : null,
+  };
 }
 
 // ── Engine ──
@@ -250,7 +286,7 @@ function macdDirections(closes: readonly number[]): Array<0 | 1 | -1> {
 }
 
 /** Parabolic SAR trend per session close (computed on each prefix, so no look-ahead). */
-function sarDirections(days: readonly Day[]): Array<0 | 1 | -1> {
+function sarDirections(days: ReadonlyArray<{ o: number; h: number; l: number; c: number }>): Array<0 | 1 | -1> {
   const bars: Bar[] = days.map((d) => [0, d.o, d.h, d.l, d.c, 0]);
   return days.map((_, i) => {
     const s = parabolicSar(bars.slice(0, i + 1));
@@ -277,17 +313,35 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
   const maxRev = fin(cfg.maxReversals) && cfg.maxReversals >= 0 ? Math.floor(cfg.maxReversals) : null;
   const trades: FuturesTrade[] = [];
   const days = groupDays(series.bars);
-  const trend: Array<0 | 1 | -1> =
-    cfg.trendFilter === "sar" ? sarDirections(days) : cfg.trendFilter === "macd" ? macdDirections(days.map((d) => d.c)) : days.map(() => 0);
+  // Indicators read the underlying's daily bars (with warm-up history) when the data has them, so the trend
+  // filter and the daily strategies signal from the first day and ignore the price jumps at futures rolls.
+  const sigDays: ReadonlyArray<{ date: string; o: number; h: number; l: number; c: number }> = series.signalDays ?? days;
+  const directions = (kind: "sar" | "macd") => (kind === "sar" ? sarDirections(sigDays) : macdDirections(sigDays.map((d) => d.c)));
+  /** Direction from the last signal day on (inclusive) or before (exclusive) `date`; 0 when none. */
+  const asOf = (dirs: ReadonlyArray<0 | 1 | -1>, date: string, inclusive: boolean): 0 | 1 | -1 => {
+    let lo = 0;
+    let hi = sigDays.length - 1;
+    let at = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const d = sigDays[mid].date;
+      if (d < date || (inclusive && d === date)) {
+        at = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return at === -1 ? 0 : dirs[at];
+  };
+  const trend = cfg.trendFilter === "none" ? null : directions(cfg.trendFilter);
   let realised = 0;
   let pos: Open | null = null;
   const equityRaw: Array<Omit<EquityPoint, "drawdown" | "drawdownPct">> = [];
 
-  /** May a new position open in `dir`, given long-only and the trend as of session `trendIdx`? */
-  const allowed = (dir: 1 | -1, trendIdx: number) => {
+  /** May a new position open in `dir`, given long-only and the trend as of `date`? */
+  const allowed = (dir: 1 | -1, date: string, inclusive: boolean) => {
     if (cfg.longOnly && dir === -1) return false;
-    if (cfg.trendFilter === "none") return true;
-    return trendIdx >= 0 && trend[trendIdx] === dir;
+    if (!trend) return true;
+    return asOf(trend, date, inclusive) === dir;
   };
 
   const fillPrice = (price: number, buying: boolean) => price * (buying ? 1 + slip : 1 - slip);
@@ -382,7 +436,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       const exitIdx = bars.findIndex((b) => b.minutes >= cfg.exitMinutes);
       const tradeBars = exitIdx === -1 ? bars : bars.slice(0, exitIdx);
       // The trend filter reads completed sessions only.
-      const can = (dir: 1 | -1) => allowed(dir, i - 1);
+      const can = (dir: 1 | -1) => allowed(dir, d.date, false);
       let dayDone = false;
       if (cfg.strategy === "dual-thrust" && i >= cfg.lookback) {
         const w = days.slice(i - cfg.lookback, i);
@@ -459,7 +513,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     }
   } else {
     // Daily signals: computed on the close, acted on at the next session's open.
-    const own: Array<0 | 1 | -1> = cfg.strategy === "sar" ? sarDirections(days) : macdDirections(days.map((d) => d.c));
+    const own = directions(cfg.strategy === "sar" ? "sar" : "macd");
     let wanted: 0 | 1 | -1 = 0;
     /** Direction stopped out or taken profit in; not re-entered until the signal changes. */
     let blocked: 0 | 1 | -1 = 0;
@@ -488,8 +542,8 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       if (held && checkExits({ t: first.t, date: d.date, o: d.o, h: d.h, l: d.l })) blocked = held.dir;
       record(d);
       // Signal for tomorrow from today's close.
-      const dir = own[i];
-      wanted = dir !== 0 && allowed(dir, i) ? dir : 0;
+      const dir = asOf(own, d.date, true);
+      wanted = dir !== 0 && allowed(dir, d.date, true) ? dir : 0;
     }
     const last = days[days.length - 1];
     if (pos && last) {

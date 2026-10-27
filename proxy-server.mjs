@@ -2701,7 +2701,7 @@ export async function handleX(route, params, creds = () => null, broker = () => 
         return { status: 422, body: { data: null, meta: { source: "cache", asOf: Date.now(), stale: true, reason: "no-live-broker" } } };
       }
       const symbol = vSymbol(params.get("symbol"), "NIFTY");
-      const interval = vEnum(params.get("interval"), new Set(["15m", "1d"]), "15m", "interval");
+      const interval = vEnum(params.get("interval"), new Set(["1m", "3m", "5m", "15m", "1d"]), "15m", "interval");
       const from = vDate(params.get("from"));
       const to = vDate(params.get("to"));
       if (!from || !to) throw new InputError("from and to are required (YYYY-MM-DD)");

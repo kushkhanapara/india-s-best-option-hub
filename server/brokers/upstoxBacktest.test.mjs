@@ -44,10 +44,13 @@ describe("fetchFuturesBacktestData", () => {
       { method: "GET", urlPattern: "future/contract\\?.*expiry_date=2026-09-29", json: { status: "success", data: [{ instrument_type: "FUT", instrument_key: "NSE_FO|1|29-09-2026", expiry: "2026-09-29", lot_size: 75 }] } },
       { method: "GET", urlPattern: "historical-candle/NSE_FO%7C1%7C29-09-2026/day/2026-09-29/2026-09-15", json: ok([candle("2026-09-29", 101), candle("2026-09-15", 100)]) },
       { method: "GET", urlPattern: "/v3/historical-candle/NSE_FO%7C2001/days/1/2026-10-27/2026-09-29", json: ok([candle("2026-10-27", 110), candle("2026-09-29", 105)]) },
+      { method: "GET", urlPattern: "/v3/historical-candle/NSE_INDEX%7CNifty%2050/days/1/2026-10-27/2026-05-18", json: ok([candle("2026-10-26", 25000), candle("2026-05-18", 23000)]) },
     ]);
     globalThis.fetch = stub.fetch;
     const r = await fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "1d", from: "2026-09-15", to: "2026-10-27" }, { now: NOW });
     expect(r.data.source).toBe("futures");
+    // warm-up: spot daily bars from 120 days before the start
+    expect(r.data.signalDaily.map((x) => x[4])).toEqual([23000, 25000]);
     expect(r.data.segments.map((s) => [s.key, s.expiry, s.lotSize, s.prevExpiry, s.bars.length])).toEqual([
       ["NSE_FO|1|29-09-2026", "2026-09-29", 75, null, 2],
       ["NSE_FO|2001", "2026-11-24", 65, "2026-09-29", 2],
@@ -66,10 +69,11 @@ describe("fetchFuturesBacktestData", () => {
     expect(r.data.source).toBe("spot");
     expect(r.data.reason).toMatch(/Upstox Plus/);
     expect(r.data.segments[0].bars.map((x) => x[4])).toEqual([24900, 25000]);
+    expect(r.data.signalDaily).not.toBeNull();
   });
 
   it("rejects bad input and over-long ranges", async () => {
-    await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "5m", from: "2026-01-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/interval/);
+    await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "2m", from: "2026-01-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/interval must be/);
     await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "15m", from: "2024-01-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/At most/);
     await expect(fetchFuturesBacktestData(creds, { symbol: "NIFTY", interval: "1d", from: "2026-03-01", to: "2026-02-01" }, { now: NOW })).rejects.toThrow(/from ≤ to/);
   });

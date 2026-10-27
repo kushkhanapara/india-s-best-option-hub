@@ -183,12 +183,13 @@ The active non-Dhan broker first when the browser sends `x-broker-id` + `x-broke
 // NSE legs carry zero Greeks; enrich them client-side with enrichChain() from @/lib/options.
 ```
 
-### `GET /api/x/futures-backtest-data?symbol=&interval=15m|1d&from=&to=`
-Candles for the futures backtester from the active broker (Upstox, `x-broker-id` + `x-broker-credentials`; 422 `no-live-broker` without one). With Upstox Plus it stitches the near-month future from the expired-instruments APIs (about six months back) plus the listed contracts; each segment also carries its bars on the previous expiry day so a position can be rolled at both closes. Without Plus it falls back to the spot index or stock (`source: "spot"`, `reason` says why). Up to 370 days of 15-minute bars or 1830 days of daily bars per request. Cached 10 min.
+### `GET /api/x/futures-backtest-data?symbol=&interval=1m|3m|5m|15m|1d&from=&to=`
+Candles for the futures backtester from the active broker (Upstox, `x-broker-id` + `x-broker-credentials`; 422 `no-live-broker` without one). With Upstox Plus it stitches the near-month future from the expired-instruments APIs (about six months back) plus the listed contracts; each segment also carries its bars on the previous expiry day so a position can be rolled at both closes. Without Plus it falls back to the spot index or stock (`source: "spot"`, `reason` says why). `signalDaily` holds the underlying spot's daily bars from 120 days before `from`, so the trend filter and the daily strategies have a signal from the first day. Up to 186 days of 1-minute bars, 370 days of 3, 5 or 15-minute bars, or 1830 days of daily bars per request. Cached 10 min.
 ```ts
-{ symbol: string; interval: "15m" | "1d"; source: "futures" | "spot"; reason?: string;
+{ symbol: string; interval: "1m" | "3m" | "5m" | "15m" | "1d"; source: "futures" | "spot"; reason?: string;
   segments: Array<{ key: string; expiry: string | null; lotSize: number | null; prevExpiry: string | null;
-    bars: Array<[epochSec, open, high, low, close, volume]> }> }
+    bars: Array<[epochSec, open, high, low, close, volume]> }>;
+  signalDaily: Array<[epochSec, open, high, low, close, volume]> | null }
 ```
 
 ### `GET /api/x/futures-screener`

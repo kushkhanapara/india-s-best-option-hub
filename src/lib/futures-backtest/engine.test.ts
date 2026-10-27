@@ -207,3 +207,34 @@ it("daily strategies do not re-enter a stopped direction until the signal change
   // still an uptrend after the stop: no new long, so the stop is the last trade
   expect(r.trades[r.trades.length - 1].exitNote).toBe("stop");
 });
+
+describe("trend warm-up from the underlying's daily bars", () => {
+  // Traded range: one intraday day only, a big upside breakout.
+  const day1 = [b("2026-10-26", "09:15", 102, 110, 100, 105), b("2026-10-26", "15:15", 105, 105, 105, 105)];
+  const day2 = [b("2026-10-27", "09:15", 106, 107, 105.5, 106.5), b("2026-10-27", "09:30", 106.5, 115, 106, 114), b("2026-10-27", "15:15", 114, 114, 114, 114)];
+  const dailyTrend = (step: number): Bar[] =>
+    Array.from({ length: 60 }, (_, i) => {
+      const d = new Date(Date.parse("2026-08-25T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10);
+      // accelerating, so MACD sits clearly on one side of its signal line
+      const c = 200 + i * step + Math.sign(step) * i * i * 0.02;
+      return b(d, "00:00", c - step / 2, c + 1, c - 1, c);
+    }).filter((x) => new Date(x[0] * 1000).toISOString().slice(0, 10) < "2026-10-27");
+  const withDaily = (daily: Bar[] | null) => ({ ...spot([...day1, ...day2]), signalDaily: daily });
+
+  it("without warm-up the filter has no trend yet and blocks every trade", () => {
+    const r = runFuturesBacktest(buildSeries(withDaily(null))!, cfg({ trendFilter: "macd" }));
+    expect(r.trades).toHaveLength(0);
+  });
+
+  it("with warm-up an uptrend allows the long on the first traded day", () => {
+    const r = runFuturesBacktest(buildSeries(withDaily(dailyTrend(0.5)))!, cfg({ trendFilter: "macd" }));
+    expect(r.trades.map((t) => [t.entryDate, t.side])).toEqual([["2026-10-27", "LONG"]]);
+    const sar = runFuturesBacktest(buildSeries(withDaily(dailyTrend(0.5)))!, cfg({ trendFilter: "sar" }));
+    expect(sar.trades.map((t) => t.side)).toEqual(["LONG"]);
+  });
+
+  it("with warm-up a downtrend blocks the long", () => {
+    const r = runFuturesBacktest(buildSeries(withDaily(dailyTrend(-0.5)))!, cfg({ trendFilter: "macd" }));
+    expect(r.trades).toHaveLength(0);
+  });
+});

@@ -25,8 +25,21 @@ import {
   type SplitHalf,
   type StrategyId,
   type TrendFilter,
+  type BarInterval,
+  BAR_INTERVALS,
 } from "@/lib/futures-backtest/engine";
-import { PERIODS, requestFor, useFuturesBacktest, type BacktestRequest, type PeriodId } from "@/lib/futures-backtest/useFuturesBacktest";
+
+type IntradayBar = Exclude<BarInterval, "1d">;
+const INTRADAY_BARS = BAR_INTERVALS.filter(
+  (b): b is (typeof BAR_INTERVALS)[number] & { id: IntradayBar } => b.id !== "1d",
+);
+import {
+  PERIODS,
+  requestFor,
+  useFuturesBacktest,
+  type BacktestRequest,
+  type PeriodId,
+} from "@/lib/futures-backtest/useFuturesBacktest";
 import { cn } from "@/lib/utils";
 
 const QUICK_SYMBOLS = ["NIFTY", "BANKNIFTY", "FINNIFTY", "RELIANCE", "HDFCBANK"];
@@ -41,7 +54,25 @@ const EXIT_LABEL: Record<FuturesTrade["exitNote"], string> = {
   end: "End of data",
 };
 
-function NumField({ id, label, value, step, min, max, onChange, suffix }: { id: string; label: string; value: number; step: number; min: number; max: number; onChange: (v: number) => void; suffix?: string }) {
+function NumField({
+  id,
+  label,
+  value,
+  step,
+  min,
+  max,
+  onChange,
+  suffix,
+}: {
+  id: string;
+  label: string;
+  value: number;
+  step: number;
+  min: number;
+  max: number;
+  onChange: (v: number) => void;
+  suffix?: string;
+}) {
   return (
     <div className="space-y-1">
       <Label htmlFor={id}>{label}</Label>
@@ -67,7 +98,17 @@ function NumField({ id, label, value, step, min, max, onChange, suffix }: { id: 
 }
 
 /** A % field where empty means off. */
-function OptionalPctField({ id, label, value, onChange }: { id: string; label: string; value: number | null; onChange: (v: number | null) => void }) {
+function OptionalPctField({
+  id,
+  label,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: number | null;
+  onChange: (v: number | null) => void;
+}) {
   return (
     <div className="space-y-1">
       <Label htmlFor={id}>{label}</Label>
@@ -95,7 +136,8 @@ function OptionalPctField({ id, label, value, onChange }: { id: string; label: s
   );
 }
 
-const fmtMoney = (v: number) => (Number.isFinite(v) ? `${v < 0 ? "−" : v > 0 ? "+" : ""}₹${formatNumberIN(Math.abs(v), 0)}` : "—");
+const fmtMoney = (v: number) =>
+  Number.isFinite(v) ? `${v < 0 ? "−" : v > 0 ? "+" : ""}₹${formatNumberIN(Math.abs(v), 0)}` : "—";
 const fmtNum = (v: number, dp = 2) => (Number.isFinite(v) ? (v === Infinity ? "∞" : v.toFixed(dp)) : "—");
 
 /** First two-thirds vs last third, with a plain verdict. */
@@ -104,18 +146,31 @@ function SplitCard({ split }: { split: NonNullable<FuturesBacktestResult["split"
   const holds = (h: SplitHalf) => h.stats.trades > 0 && h.stats.netPnl > 0 && h.stats.profitFactor > 1;
   const verdict =
     holds(split.first) && holds(split.last)
-      ? { tone: "text-bullish", text: "Profitable in both parts after charges. Still check another symbol before trusting it." }
+      ? {
+          tone: "text-bullish",
+          text: "Profitable in both parts after charges. Still check another symbol before trusting it.",
+        }
       : holds(split.first)
-        ? { tone: "text-warning", text: "Worked in the first part but not the last third: likely fitted to the past, not a lasting edge." }
+        ? {
+            tone: "text-warning",
+            text: "Worked in the first part but not the last third: likely fitted to the past, not a lasting edge.",
+          }
         : holds(split.last)
           ? { tone: "text-warning", text: "Only the last third made money: too short a stretch to rely on." }
           : { tone: "text-bearish", text: "Lost money in both parts after charges." };
   const rows: Array<{ label: string; get: (h: SplitHalf) => string; tone?: (h: SplitHalf) => string }> = [
-    { label: "Net P&L", get: (h) => fmtMoney(h.stats.netPnl), tone: (h) => (h.stats.netPnl > 0 ? "text-bullish" : h.stats.netPnl < 0 ? "text-bearish" : "") },
+    {
+      label: "Net P&L",
+      get: (h) => fmtMoney(h.stats.netPnl),
+      tone: (h) => (h.stats.netPnl > 0 ? "text-bullish" : h.stats.netPnl < 0 ? "text-bearish" : ""),
+    },
     { label: "Trades", get: (h) => String(h.stats.trades) },
     { label: "Win rate", get: (h) => (Number.isFinite(h.stats.winRate) ? `${h.stats.winRate.toFixed(0)}%` : "—") },
     { label: "Profit factor", get: (h) => fmtNum(h.stats.profitFactor) },
-    { label: "Max drawdown", get: (h) => (h.stats.maxDrawdown > 0 ? `−₹${formatNumberIN(h.stats.maxDrawdown, 0)}` : "—") },
+    {
+      label: "Max drawdown",
+      get: (h) => (h.stats.maxDrawdown > 0 ? `−₹${formatNumberIN(h.stats.maxDrawdown, 0)}` : "—"),
+    },
     { label: "Charges", get: (h) => `₹${formatNumberIN(h.stats.charges, 0)}` },
   ];
   return (
@@ -158,7 +213,13 @@ function SplitCard({ split }: { split: NonNullable<FuturesBacktestResult["split"
 function TradesList({ trades }: { trades: FuturesTrade[] }) {
   const [limit, setLimit] = useState(50);
   const shown = [...trades].reverse().slice(0, limit);
-  if (trades.length === 0) return <EmptyState title="No trades" body="The rules never fired in this period. Try a longer period or other parameters." />;
+  if (trades.length === 0)
+    return (
+      <EmptyState
+        title="No trades"
+        body="The rules never fired in this period. Try a longer period or other parameters."
+      />
+    );
   return (
     <div>
       <ScrollRegion label="Backtest trades" className="relative">
@@ -183,16 +244,31 @@ function TradesList({ trades }: { trades: FuturesTrade[] }) {
               <tr key={t.id} className="transition-colors duration-fast hover:bg-control-track [&>td]:px-2 [&>td]:py-1">
                 <td className="pl-4 font-num tabular-nums text-muted-foreground">{t.id}</td>
                 <td>
-                  <span className={cn("rounded-chip px-1 text-micro font-semibold uppercase", t.side === "LONG" ? "bg-wash-profit text-bullish" : "bg-wash-loss text-bearish")}>{t.side}</span>
+                  <span
+                    className={cn(
+                      "rounded-chip px-1 text-micro font-semibold uppercase",
+                      t.side === "LONG" ? "bg-wash-profit text-bullish" : "bg-wash-loss text-bearish",
+                    )}
+                  >
+                    {t.side}
+                  </span>
                 </td>
                 <td className="whitespace-nowrap">{formatDateIST(t.entryDate)}</td>
-                <td className="whitespace-nowrap">{t.exitDate === t.entryDate ? <span className="text-muted-foreground">same day</span> : formatDateIST(t.exitDate)}</td>
+                <td className="whitespace-nowrap">
+                  {t.exitDate === t.entryDate ? (
+                    <span className="text-muted-foreground">same day</span>
+                  ) : (
+                    formatDateIST(t.exitDate)
+                  )}
+                </td>
                 <td className="text-right font-num tabular-nums">{formatNumberIN(t.entrySpot, 2)}</td>
                 <td className="text-right font-num tabular-nums">{formatNumberIN(t.exitSpot, 2)}</td>
                 <td className="text-right">
                   <Signed value={t.gross} decimals={0} suffix="" />
                 </td>
-                <td className="text-right font-num tabular-nums text-muted-foreground">{formatNumberIN(t.charges, 0)}</td>
+                <td className="text-right font-num tabular-nums text-muted-foreground">
+                  {formatNumberIN(t.charges, 0)}
+                </td>
                 <td className="text-right font-semibold">
                   <Signed value={t.net} decimals={0} suffix="" />
                 </td>
@@ -220,12 +296,13 @@ export function FuturesBacktestPanel() {
   const id = useId();
   const [symbolInput, setSymbolInput] = useState("NIFTY");
   const [period, setPeriod] = useState<PeriodId>("6M");
+  const [barSize, setBarSize] = useState<IntradayBar>("15m");
   const [cfg, setCfg] = useState<FuturesBacktestConfig>({ ...DEFAULT_FB_CONFIG, symbol: "NIFTY" });
   const [request, setRequest] = useState<BacktestRequest | null>(null);
   const [runId, setRunId] = useState(0);
   const patch = (p: Partial<FuturesBacktestConfig>) => setCfg((c) => ({ ...c, ...p }));
   const intraday = isIntraday(cfg.strategy);
-  const periods = PERIODS.filter((p) => intraday ? !("dailyOnly" in p) : true);
+  const periods = PERIODS.filter((p) => (intraday ? !("dailyOnly" in p) : true));
 
   const bt = useFuturesBacktest(request, cfg, runId);
   const symbolOk = /^[A-Z0-9&-]{1,20}$/.test(symbolInput.trim().toUpperCase());
@@ -233,14 +310,16 @@ export function FuturesBacktestPanel() {
   const run = () => {
     const symbol = symbolInput.trim().toUpperCase();
     setCfg((c) => ({ ...c, symbol }));
-    setRequest(requestFor(symbol, cfg.strategy, period));
+    setRequest(requestFor(symbol, cfg.strategy, period, barSize));
     setRunId((n) => n + 1);
   };
 
   // A strategy switch between intraday and daily needs different candles: ask for a new run.
   const stale = useMemo(
-    () => request !== null && (request.interval !== (intraday ? "15m" : "1d") || request.symbol !== symbolInput.trim().toUpperCase()),
-    [request, intraday, symbolInput],
+    () =>
+      request !== null &&
+      (request.interval !== (intraday ? barSize : "1d") || request.symbol !== symbolInput.trim().toUpperCase()),
+    [request, intraday, barSize, symbolInput],
   );
 
   if (!bt.available) {
@@ -264,11 +343,23 @@ export function FuturesBacktestPanel() {
         <div className="flex flex-wrap items-end gap-3">
           <div className="space-y-1">
             <Label htmlFor={`${id}-sym`}>Symbol</Label>
-            <Input id={`${id}-sym`} value={symbolInput} onChange={(e) => setSymbolInput(e.target.value.toUpperCase())} className="w-32" aria-invalid={!symbolOk} />
+            <Input
+              id={`${id}-sym`}
+              value={symbolInput}
+              onChange={(e) => setSymbolInput(e.target.value.toUpperCase())}
+              className="w-32"
+              aria-invalid={!symbolOk}
+            />
           </div>
           <div className="flex flex-wrap gap-1 pb-0.5">
             {QUICK_SYMBOLS.map((s) => (
-              <Button key={s} type="button" size="sm" variant={symbolInput === s ? "secondary" : "ghost"} onClick={() => setSymbolInput(s)}>
+              <Button
+                key={s}
+                type="button"
+                size="sm"
+                variant={symbolInput === s ? "secondary" : "ghost"}
+                onClick={() => setSymbolInput(s)}
+              >
                 {s}
               </Button>
             ))}
@@ -290,9 +381,33 @@ export function FuturesBacktestPanel() {
               </SelectContent>
             </Select>
           </div>
+          {intraday ? (
+            <div className="space-y-1">
+              <span className="text-body-sm font-medium">Bars</span>
+              <ToggleGroup
+                type="single"
+                size="sm"
+                value={barSize}
+                onValueChange={(v) => v && setBarSize(v as IntradayBar)}
+                aria-label="Bar size"
+              >
+                {INTRADAY_BARS.map((b) => (
+                  <ToggleGroupItem key={b.id} value={b.id} title={`${b.label} bars, up to ${b.maxDays} days`}>
+                    {b.id}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            </div>
+          ) : null}
           <div className="space-y-1">
             <span className="text-body-sm font-medium">Period</span>
-            <ToggleGroup type="single" size="sm" value={periods.some((p) => p.id === period) ? period : "6M"} onValueChange={(v) => v && setPeriod(v as PeriodId)} aria-label="Backtest period">
+            <ToggleGroup
+              type="single"
+              size="sm"
+              value={periods.some((p) => p.id === period) ? period : "6M"}
+              onValueChange={(v) => v && setPeriod(v as PeriodId)}
+              aria-label="Backtest period"
+            >
               {periods.map((p) => (
                 <ToggleGroupItem key={p.id} value={p.id}>
                   {p.label}
@@ -302,15 +417,45 @@ export function FuturesBacktestPanel() {
           </div>
           {cfg.strategy === "dual-thrust" ? (
             <>
-              <NumField id={`${id}-k1`} label="Buy k1" value={cfg.k1} step={0.05} min={0.1} max={2} onChange={(k1) => patch({ k1 })} />
-              <NumField id={`${id}-k2`} label="Sell k2" value={cfg.k2} step={0.05} min={0.1} max={2} onChange={(k2) => patch({ k2 })} />
-              <NumField id={`${id}-n`} label="Sessions" value={cfg.lookback} step={1} min={1} max={5} onChange={(lookback) => patch({ lookback: Math.round(lookback) })} />
+              <NumField
+                id={`${id}-k1`}
+                label="Buy k1"
+                value={cfg.k1}
+                step={0.05}
+                min={0.1}
+                max={2}
+                onChange={(k1) => patch({ k1 })}
+              />
+              <NumField
+                id={`${id}-k2`}
+                label="Sell k2"
+                value={cfg.k2}
+                step={0.05}
+                min={0.1}
+                max={2}
+                onChange={(k2) => patch({ k2 })}
+              />
+              <NumField
+                id={`${id}-n`}
+                label="Sessions"
+                value={cfg.lookback}
+                step={1}
+                min={1}
+                max={5}
+                onChange={(lookback) => patch({ lookback: Math.round(lookback) })}
+              />
             </>
           ) : null}
           {cfg.strategy === "orb" ? (
             <div className="space-y-1">
               <span className="text-body-sm font-medium">Opening range</span>
-              <ToggleGroup type="single" size="sm" value={String(cfg.orMinutes)} onValueChange={(v) => v && patch({ orMinutes: Number(v) })} aria-label="Opening range length">
+              <ToggleGroup
+                type="single"
+                size="sm"
+                value={String(cfg.orMinutes)}
+                onValueChange={(v) => v && patch({ orMinutes: Number(v) })}
+                aria-label="Opening range length"
+              >
                 {[15, 30, 45, 60].map((m) => (
                   <ToggleGroupItem key={m} value={String(m)}>
                     {m}m
@@ -321,8 +466,18 @@ export function FuturesBacktestPanel() {
           ) : null}
         </div>
         <div className="flex flex-wrap items-end gap-3">
-          <OptionalPctField id={`${id}-stop`} label="Stop-loss" value={cfg.stopPct} onChange={(stopPct) => patch({ stopPct })} />
-          <OptionalPctField id={`${id}-target`} label="Target" value={cfg.targetPct} onChange={(targetPct) => patch({ targetPct })} />
+          <OptionalPctField
+            id={`${id}-stop`}
+            label="Stop-loss"
+            value={cfg.stopPct}
+            onChange={(stopPct) => patch({ stopPct })}
+          />
+          <OptionalPctField
+            id={`${id}-target`}
+            label="Target"
+            value={cfg.targetPct}
+            onChange={(targetPct) => patch({ targetPct })}
+          />
           <div className="space-y-1">
             <Label htmlFor={`${id}-trend`}>Daily trend filter</Label>
             <Select value={cfg.trendFilter} onValueChange={(v) => patch({ trendFilter: v as TrendFilter })}>
@@ -339,7 +494,10 @@ export function FuturesBacktestPanel() {
           {cfg.strategy === "dual-thrust" ? (
             <div className="space-y-1">
               <Label htmlFor={`${id}-rev`}>Reversals a day</Label>
-              <Select value={cfg.maxReversals === null ? "any" : String(cfg.maxReversals)} onValueChange={(v) => patch({ maxReversals: v === "any" ? null : Number(v) })}>
+              <Select
+                value={cfg.maxReversals === null ? "any" : String(cfg.maxReversals)}
+                onValueChange={(v) => patch({ maxReversals: v === "any" ? null : Number(v) })}
+              >
                 <SelectTrigger id={`${id}-rev`} className="w-32">
                   <SelectValue />
                 </SelectTrigger>
@@ -352,12 +510,40 @@ export function FuturesBacktestPanel() {
               </Select>
             </div>
           ) : null}
-          <p className="pb-1.5 text-body-sm text-muted-foreground">Stop and target are % of the entry price; empty = off. The trend filter only allows trades in the direction of yesterday's daily trend.</p>
+          <p className="pb-1.5 text-body-sm text-muted-foreground">
+            Stop and target are % of the entry price; empty = off. The trend filter only allows trades in the direction
+            of yesterday's daily trend.
+          </p>
         </div>
         <div className="flex flex-wrap items-end gap-3">
-          <NumField id={`${id}-lots`} label="Lots" value={cfg.lots} step={1} min={1} max={100} onChange={(lots) => patch({ lots: Math.round(lots) })} />
-          <NumField id={`${id}-slip`} label="Slippage" value={cfg.slippagePct} step={0.01} min={0} max={1} suffix="% per fill" onChange={(slippagePct) => patch({ slippagePct })} />
-          <NumField id={`${id}-cap`} label="Capital ₹" value={cfg.capital} step={50_000} min={10_000} max={100_000_000} onChange={(capital) => patch({ capital })} />
+          <NumField
+            id={`${id}-lots`}
+            label="Lots"
+            value={cfg.lots}
+            step={1}
+            min={1}
+            max={100}
+            onChange={(lots) => patch({ lots: Math.round(lots) })}
+          />
+          <NumField
+            id={`${id}-slip`}
+            label="Slippage"
+            value={cfg.slippagePct}
+            step={0.01}
+            min={0}
+            max={1}
+            suffix="% per fill"
+            onChange={(slippagePct) => patch({ slippagePct })}
+          />
+          <NumField
+            id={`${id}-cap`}
+            label="Capital ₹"
+            value={cfg.capital}
+            step={50_000}
+            min={10_000}
+            max={100_000_000}
+            onChange={(capital) => patch({ capital })}
+          />
           <div className="space-y-1">
             <Label htmlFor={`${id}-broker`}>Brokerage</Label>
             <Select value={cfg.brokerId} onValueChange={(v) => patch({ brokerId: v })}>
@@ -382,14 +568,22 @@ export function FuturesBacktestPanel() {
             {bt.isLoading ? "Loading candles…" : request ? "Run again" : "Run backtest"}
           </Button>
         </div>
-        <p className="text-body-sm text-muted-foreground">{STRATEGIES.find((s) => s.id === cfg.strategy)?.hint}. Parameter changes re-run instantly on the loaded candles.</p>
+        <p className="text-body-sm text-muted-foreground">
+          {STRATEGIES.find((s) => s.id === cfg.strategy)?.hint}. Parameter changes re-run instantly on the loaded
+          candles.
+        </p>
       </div>
 
       {request === null ? (
-        <EmptyState title="Pick a symbol and strategy, then run" body="Intraday strategies use 15-minute candles (up to a year); daily strategies use daily candles (up to 5 years)." />
+        <EmptyState
+          title="Pick a symbol and strategy, then run"
+          body="Intraday strategies use 1, 3, 5 or 15-minute candles (1-minute up to 6 months, the others up to a year); daily strategies use daily candles (up to 5 years). Smaller bars measure the opening range and stops more precisely."
+        />
       ) : bt.isLoading && !r ? (
         <div className="space-y-2 p-4" role="status" aria-busy="true" aria-label="Loading candles">
-          <p className="text-body-sm text-muted-foreground">Loading candles from Upstox. A year of 15-minute bars takes a few seconds.</p>
+          <p className="text-body-sm text-muted-foreground">
+            Loading candles from Upstox. A year of 15-minute bars takes a few seconds.
+          </p>
           {["a", "b", "c", "d"].map((k) => (
             <div key={k} className="h-6 animate-pulse rounded-sm bg-control-track" />
           ))}
@@ -408,22 +602,40 @@ export function FuturesBacktestPanel() {
               </Badge>
             )}
             <span className="text-muted-foreground">
-              {bt.series?.symbol} · {r.from ? formatDateIST(r.from) : ""} to {r.to ? formatDateIST(r.to) : ""} · {r.days} sessions · {bt.series?.interval === "15m" ? "15-minute" : "daily"} bars
+              {bt.series?.symbol} · {r.from ? formatDateIST(r.from) : ""} to {r.to ? formatDateIST(r.to) : ""} ·{" "}
+              {r.days} sessions · {BAR_INTERVALS.find((x) => x.id === bt.series?.interval)?.label ?? ""} bars
             </span>
-            {stale ? <span className="text-warning">Settings changed the symbol or bar size: press Run again.</span> : null}
-            <Button variant="outline" size="sm" className="ml-auto" onClick={() => downloadText(`futures-backtest-${cfg.symbol}-${cfg.strategy}.csv`, futuresTradesToCsv(r.trades, cfg.symbol), "text/csv")} disabled={r.trades.length === 0}>
+            {stale ? (
+              <span className="text-warning">Settings changed the symbol or bar size: press Run again.</span>
+            ) : null}
+            <Button
+              variant="outline"
+              size="sm"
+              className="ml-auto"
+              onClick={() =>
+                downloadText(
+                  `futures-backtest-${cfg.symbol}-${cfg.strategy}.csv`,
+                  futuresTradesToCsv(r.trades, cfg.symbol),
+                  "text/csv",
+                )
+              }
+              disabled={r.trades.length === 0}
+            >
               <Download aria-hidden="true" />
               Trades CSV
             </Button>
           </div>
           {bt.source === "spot" && bt.reason ? (
             <p className="rounded-tile bg-wash-warning px-3 py-2 text-body-sm text-warning">
-              {bt.reason} Prices are the spot, so futures basis and roll costs are not in these numbers; charges are still futures charges.
+              {bt.reason} Prices are the spot, so futures basis and roll costs are not in these numbers; charges are
+              still futures charges.
             </p>
           ) : null}
           <BacktestSummary stats={r.stats} capital={cfg.capital} />
           {r.split ? <SplitCard split={r.split} /> : null}
-          {r.equity.length > 1 ? <EquityChart points={r.equity} capital={cfg.capital} sample={bt.source === "spot"} /> : null}
+          {r.equity.length > 1 ? (
+            <EquityChart points={r.equity} capital={cfg.capital} sample={bt.source === "spot"} />
+          ) : null}
           <div className="overflow-hidden rounded-tile border border-separator">
             <TradesList trades={r.trades} />
           </div>

@@ -25,10 +25,10 @@ import { futuresByUnderlying, underlyingKey } from "./upstoxInstruments.mjs";
 
 const DAY_MS = 86_400_000;
 const IST_OFFSET_MS = 5.5 * 3600 * 1000;
-/** Longest span per request: intraday bars are many calls, daily bars are one. */
-export const MAX_SPAN_DAYS = Object.freeze({ "15m": 370, "1d": 1830 });
+/** Longest span per request: intraday bars are many calls (and 1-minute bars a large response), daily bars are one. */
+export const MAX_SPAN_DAYS = Object.freeze({ "1m": 186, "3m": 370, "5m": 370, "15m": 370, "1d": 1830 });
 const CHUNK_DAYS = 28;
-const EXPIRED_INTERVAL = { "15m": "15minute", "1d": "day" };
+const EXPIRED_INTERVAL = { "1m": "1minute", "3m": "3minute", "5m": "5minute", "15m": "15minute", "1d": "day" };
 
 const istToday = (now) => new Date(now + IST_OFFSET_MS).toISOString().slice(0, 10);
 const addDays = (iso, n) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);
@@ -117,14 +117,33 @@ async function futuresSegments(creds, symbol, underlying, interval, from, to, to
   return segments;
 }
 
+/** Calendar days of daily history fetched before `from`, so MACD (~35 sessions) and SAR signal from day one. */
+export const WARMUP_DAYS = 120;
+
+/**
+ * Daily candles of the underlying (spot index or stock) from WARMUP_DAYS before `from` to `end`. The
+ * backtester computes its trend filter and daily signals on these: they are ready on the first day, and the
+ * spot has none of the price jumps a stitched futures series shows at each roll. Null when unavailable.
+ */
+async function signalDaily(creds, underlying, from, end) {
+  try {
+    const bars = await listedCandles(creds, underlying, "1d", addDays(from, -WARMUP_DAYS), end);
+    return bars.length > 0 ? bars : null;
+  } catch (e) {
+    if (e?.code === "UPSTREAM_AUTH") throw e;
+    return null;
+  }
+}
+
 /**
  * { status, data: { symbol, interval, source: "futures" | "spot", reason?, segments: [{ key, expiry, lotSize,
- *   prevExpiry, bars: [[epochSec, o, h, l, c, v]] }] } }. Spot mode has one segment with expiry/lotSize null.
+ *   prevExpiry, bars: [[epochSec, o, h, l, c, v]] }], signalDaily: Bar[] | null } }. Spot mode has one segment
+ * with expiry/lotSize null.
  */
 export async function fetchFuturesBacktestData(creds, { symbol, interval, from, to } = {}, { now = Date.now() } = {}) {
   const sym = String(symbol ?? "").toUpperCase();
   if (!/^[A-Z0-9&-]{1,20}$/.test(sym)) throw new BrokerInputError("symbol must be an NSE index or F&O stock");
-  if (!MAX_SPAN_DAYS[interval]) throw new BrokerInputError("interval must be 15m or 1d");
+  if (!MAX_SPAN_DAYS[interval]) throw new BrokerInputError(`interval must be one of ${Object.keys(MAX_SPAN_DAYS).join(", ")}`);
   const today = istToday(now);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(from)) || !/^\d{4}-\d{2}-\d{2}$/.test(String(to)) || from > to) throw new BrokerInputError("from and to must be YYYY-MM-DD with from ≤ to");
   const end = minIso(to, today);
@@ -136,7 +155,7 @@ export async function fetchFuturesBacktestData(creds, { symbol, interval, from, 
     const segments = await futuresSegments(creds, sym, underlying, interval, from, end, today);
     // Only call it futures history when expired contracts actually cover the start of the range.
     if (segments.length > 0 && segments[0].bars[0][0] * 1000 <= Date.parse(`${from}T23:59:59+05:30`) + 45 * DAY_MS) {
-      return { status: "success", data: { symbol: sym, interval, source: "futures", segments } };
+      return { status: "success", data: { symbol: sym, interval, source: "futures", segments, signalDaily: await signalDaily(creds, underlying, from, end) } };
     }
     reason = "Upstox returned no expired futures for this range.";
   } catch (e) {
@@ -145,8 +164,9 @@ export async function fetchFuturesBacktestData(creds, { symbol, interval, from, 
   }
   const bars = await listedCandles(creds, underlying, interval, from, end);
   if (bars.length === 0) throw new Error(`Upstox returned no candles for ${sym}.`);
+  const daily = await signalDaily(creds, underlying, from, end);
   return {
     status: "success",
-    data: { symbol: sym, interval, source: "spot", reason: `${reason} Using the spot ${underlying.startsWith("NSE_INDEX") || underlying.startsWith("BSE_INDEX") ? "index" : "stock"} as a stand-in.`, segments: [{ key: underlying, expiry: null, lotSize: null, prevExpiry: null, bars }] },
+    data: { symbol: sym, interval, source: "spot", reason: `${reason} Using the spot ${underlying.startsWith("NSE_INDEX") || underlying.startsWith("BSE_INDEX") ? "index" : "stock"} as a stand-in.`, segments: [{ key: underlying, expiry: null, lotSize: null, prevExpiry: null, bars }], signalDaily: daily },
   };
 }
