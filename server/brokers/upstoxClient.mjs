@@ -20,11 +20,14 @@ export const UPSTOX_HFT = "https://api-hft.upstox.com";
 
 const AUTH_CODES = new Set(["UDAPI100050", "UDAPI100016", "UDAPI100067", "UDAPI100073"]);
 const INPUT_CODES = new Set(["UDAPI100036", "UDAPI100038", "UDAPI100011", "UDAPI1087", "UDAPI1088"]);
+/** "Upstox Plus only" (expired-instruments APIs). Sent with HTTP 401, but the token is fine. */
+export const PLAN_REQUIRED_CODE = "UDAPI1149";
+const isAuthFailure = (httpStatus, errorCode) => errorCode !== PLAN_REQUIRED_CODE && (httpStatus === 401 || AUTH_CODES.has(errorCode));
 
 export class UpstoxApiError extends BrokerError {
   constructor(message, { httpStatus = 0, errorCode = "" } = {}) {
     let code = "UPSTREAM_ERROR";
-    if (httpStatus === 401 || AUTH_CODES.has(errorCode)) code = "UPSTREAM_AUTH";
+    if (isAuthFailure(httpStatus, errorCode)) code = "UPSTREAM_AUTH";
     else if (httpStatus === 429 || errorCode === "UDAPI10005") code = "UPSTREAM_RATE_LIMIT";
     else if (INPUT_CODES.has(errorCode)) code = "UPSTREAM_INPUT";
     super(message, { code, statusCode: 502 });
@@ -60,7 +63,7 @@ export async function upstoxFetch(path, creds, { method = "GET", query, json, fo
     const e = Array.isArray(parsed?.errors) ? parsed.errors[0] : null;
     const errorCode = String(e?.errorCode ?? e?.error_code ?? "");
     const detail = e?.message || parsed?.message || text.slice(0, 200) || `HTTP ${res.status}`;
-    const hint = res.status === 401 || AUTH_CODES.has(errorCode)
+    const hint = isAuthFailure(res.status, errorCode)
       ? " Generate a fresh access token (Upstox tokens expire at 3:30 AM IST) and paste it in Broker Settings."
       : "";
     throw new UpstoxApiError(`Upstox API error [${res.status}${errorCode ? ` ${errorCode}` : ""}]: ${detail}.${hint}`, { httpStatus: res.status, errorCode });

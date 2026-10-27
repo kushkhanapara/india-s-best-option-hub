@@ -166,3 +166,4 @@ export { buildOrderBody, buildModifyBody, placeOrder, modifyOrder, cancelOrder, 
 export { createFeed } from "./upstoxFeed.mjs";
 export { fetchFuturesSnapshot } from "./upstoxFutures.mjs";
 export { fetchFuturesSignalData } from "./upstoxSignals.mjs";
+export { fetchFuturesBacktestData } from "./upstoxBacktest.mjs";

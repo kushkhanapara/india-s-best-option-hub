@@ -183,6 +183,14 @@ The active non-Dhan broker first when the browser sends `x-broker-id` + `x-broke
 // NSE legs carry zero Greeks; enrich them client-side with enrichChain() from @/lib/options.
 ```
 
+### `GET /api/x/futures-backtest-data?symbol=&interval=15m|1d&from=&to=`
+Candles for the futures backtester from the active broker (Upstox, `x-broker-id` + `x-broker-credentials`; 422 `no-live-broker` without one). With Upstox Plus it stitches the near-month future from the expired-instruments APIs (about six months back) plus the listed contracts; each segment also carries its bars on the previous expiry day so a position can be rolled at both closes. Without Plus it falls back to the spot index or stock (`source: "spot"`, `reason` says why). Up to 370 days of 15-minute bars or 1830 days of daily bars per request. Cached 10 min.
+```ts
+{ symbol: string; interval: "15m" | "1d"; source: "futures" | "spot"; reason?: string;
+  segments: Array<{ key: string; expiry: string | null; lotSize: number | null; prevExpiry: string | null;
+    bars: Array<[epochSec, open, high, low, close, volume]> }> }
+```
+
 ### `GET /api/x/futures-screener`
 Live snapshot of every NSE index and stock future (near, next, far) plus its spot, from the active broker's batched quotes (Upstox: ~850 keys in 2 calls). Needs `x-broker-id: upstox` + `x-broker-credentials`; without a broker that offers it the route answers 422 with `meta.reason: "no-live-broker"` and the page falls back to the bhavcopy. Cached 5 s. OI change compares with the last OI the proxy saw on an earlier day (`.cache/snapshots/upstoxFutOI`), so it is `null` until one exists.
 ```ts

@@ -2694,6 +2694,23 @@ export async function handleX(route, params, creds = () => null, broker = () => 
       return envelope(`chain-multi:${symbol}:${raw}:${tag}`, 15000, dhanCreds ? "dhan" : "nse", () => chainMulti(symbol, raw, dhanCreds, b));
     }
 
+    case "futures-backtest-data": {
+      // Candles for the futures backtester: stitched near-month futures (Upstox Plus) or the spot.
+      const b = broker();
+      if (!b || typeof b.adapter.fetchFuturesBacktestData !== "function") {
+        return { status: 422, body: { data: null, meta: { source: "cache", asOf: Date.now(), stale: true, reason: "no-live-broker" } } };
+      }
+      const symbol = vSymbol(params.get("symbol"), "NIFTY");
+      const interval = vEnum(params.get("interval"), new Set(["15m", "1d"]), "15m", "interval");
+      const from = vDate(params.get("from"));
+      const to = vDate(params.get("to"));
+      if (!from || !to) throw new InputError("from and to are required (YYYY-MM-DD)");
+      return envelope(`futures-backtest:${b.id}${brokerCredTag(b.creds)}:${symbol}:${interval}:${from}:${to}`, 10 * 60_000, b.id, async () => {
+        const r = await b.adapter.fetchFuturesBacktestData(b.creds, { symbol, interval, from, to });
+        return { data: r.data };
+      });
+    }
+
     case "futures-signals": {
       // Daily and opening-range candles for every near-month future, from the active broker (Upstox).
       const b = broker();
