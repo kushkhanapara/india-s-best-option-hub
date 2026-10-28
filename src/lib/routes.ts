@@ -305,6 +305,18 @@ export const ROUTES: RouteDef[] = [
 
   // ── Strategy ────────────────────────────────────────────────────────────
   {
+    path: "/trade-ideas",
+    title: "Trade Ideas",
+    navLabel: "Trade Ideas",
+    group: "Strategy",
+    icon: "Lightbulb",
+    keywords: ["calls", "ideas", "signals", "buy", "sell", "futures", "breakout", "trend", "qualified", "backtest", "holding period"],
+    badge: "New",
+    description: "Futures calls from rules that passed a backtest, with the evidence, levels and holding period.",
+    page: "TradeIdeas",
+    lazy: pageLoader("TradeIdeas"),
+  },
+  {
     path: "/strategy-builder",
     title: "Strategy Builder",
     navLabel: "Strategy Builder",

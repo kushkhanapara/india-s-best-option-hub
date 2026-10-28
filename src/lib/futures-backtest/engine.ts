@@ -9,6 +9,11 @@
  *    other side of the range is the stop, flat at the session exit time. One trade a day.
  *  - sar / macd (positional, daily): the daily signal at a close sets the position for the next open
  *    (Parabolic SAR trend, or MACD 12/26/9 above/below its signal). Held overnight.
+ *  - breakout20 / emaPullback / oiFollow (positional, daily): the rules in ./rules.ts. A signal at a close is
+ *    entered at the next open with the rule's own stop, target and maximum hold; the rule's exit signal closes
+ *    at the next open; stop and target are checked against each later session's range (stop first), and a
+ *    position reaching its maximum hold closes at that session's close. The rule's levels move with the price
+ *    gap at a roll.
  *
  * Fills: a breakout fills at the trigger, or at the bar's open when the bar gapped through it; daily
  * signals fill at the next session's open; slippage worsens every fill by `slippagePct`. When one bar
@@ -38,6 +43,10 @@
  *
  * The split compares the first two-thirds of the sessions with the last third: a rule tuned to the
  * whole period often holds up in the first part only.
+ *
+ * Corporate actions: buildSeries finds splits and bonuses as overnight price jumps (JUMP_DOWN / JUMP_UP) and
+ * back-adjusts everything before them (prices × ratio, OI and lot sizes ÷ ratio), as charting platforms do.
+ * Without it a 1:1 bonus reads as a 50% crash and wrecks indicators, stops and P&L.
  */
 import {
   BROKER_PRESETS,
@@ -50,9 +59,10 @@ import {
 import { computeStats, withDrawdown } from "@/lib/backtest/stats";
 import type { BacktestStats, EquityPoint, Trade } from "@/lib/backtest/types";
 import { emaSeries, parabolicSar, type Bar } from "@/lib/futures-screener/signals";
+import { getRule, type RuleBar, type RuleSignal } from "./rules";
 
-export type StrategyId = "dual-thrust" | "orb" | "sar" | "macd";
-export type ExitNote = "reverse" | "opposite" | "stop" | "target" | "session" | "signal" | "roll" | "end";
+export type StrategyId = "dual-thrust" | "orb" | "sar" | "macd" | "breakout20" | "emaPullback" | "oiFollow";
+export type ExitNote = "reverse" | "opposite" | "stop" | "target" | "session" | "signal" | "time" | "roll" | "end";
 export type TrendFilter = "none" | "sar" | "macd";
 export type OiFilter = "none" | "day" | "recent";
 /** Bars back for the "recent" OI filter. */
@@ -73,6 +83,9 @@ export const STRATEGIES: ReadonlyArray<{ id: StrategyId; label: string; intraday
   { id: "orb", label: "Opening-range breakout", intraday: true, hint: "Trades the first break of the opening range, stop at the other side, flat by the session exit" },
   { id: "sar", label: "Parabolic SAR", intraday: false, hint: "Daily stop-and-reverse trend following, held overnight" },
   { id: "macd", label: "MACD crossover", intraday: false, hint: "Daily MACD 12/26/9 above or below its signal line, held overnight" },
+  { id: "breakout20", label: "20-day breakout", intraday: false, hint: "Close beyond the prior 20-session high or low, stop 2 × ATR, exit on a 10-session reversal, up to 40 sessions" },
+  { id: "emaPullback", label: "EMA trend pullback", intraday: false, hint: "Dip to the 20 EMA in a 20/50 EMA trend, stop at the 5-session extreme, target 2 × risk, up to 15 sessions" },
+  { id: "oiFollow", label: "OI buildup follow-through", intraday: false, hint: "Three closes one way with OI rising each day, stop 1.5 × ATR, target 3 × ATR, up to 10 sessions (needs futures OI)" },
 ];
 
 export function isIntraday(id: StrategyId): boolean {
@@ -189,6 +202,54 @@ export interface Series {
   segments: Segment[];
   /** Underlying daily bars incl. warm-up before the first traded day (null: indicators use the traded days). */
   signalDays: OhlcDay[] | null;
+  /** Corporate actions (splits, bonuses) found as overnight price jumps; earlier data is back-adjusted. */
+  adjustments: PriceAdjustment[];
+}
+
+export interface PriceAdjustment {
+  /** First session at the new price scale. */
+  date: string;
+  /** New price ÷ old price at the jump (0.5 for a 1:1 bonus or 2-for-1 split). */
+  ratio: number;
+}
+
+/**
+ * An overnight move outside these bounds is treated as a corporate action, not trading: NSE F&O stocks and
+ * indices do not fall 40% or rise 65% between one close and the next open on news, while a 1:1 bonus or a
+ * 2-for-1 split halves the price (ratio 0.5) and a 1:5 split cuts it to a fifth.
+ */
+export const JUMP_DOWN = 0.6;
+export const JUMP_UP = 1.65;
+
+/** Overnight jumps (first bar of a day vs the last bar of the previous day) that look like corporate actions. */
+function findJumps(rows: ReadonlyArray<{ date: string; o: number; c: number }>): Map<number, number> {
+  const jumps = new Map<number, number>(); // index of the first bar at the new scale -> ratio
+  for (let k = 1; k < rows.length; k++) {
+    if (rows[k].date === rows[k - 1].date) continue;
+    const r = rows[k].o / rows[k - 1].c;
+    if (r < JUMP_DOWN || r > JUMP_UP) jumps.set(k, r);
+  }
+  return jumps;
+}
+
+/** Scale every row before each jump by the product of the later jump ratios (prices, and inverse for OI). */
+function backAdjust<T extends { o: number; h: number; l: number; c: number; oi?: number | null }>(rows: T[], jumps: Map<number, number>): number[] {
+  const factors = new Array<number>(rows.length).fill(1);
+  let factor = 1;
+  for (let k = rows.length - 1; k >= 0; k--) {
+    factors[k] = factor;
+    if (factor !== 1) {
+      const row = rows[k];
+      row.o *= factor;
+      row.h *= factor;
+      row.l *= factor;
+      row.c *= factor;
+      if (row.oi !== undefined && row.oi !== null) row.oi = row.oi / factor;
+    }
+    const r = jumps.get(k);
+    if (r !== undefined) factor *= r;
+  }
+  return factors;
 }
 
 const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -220,11 +281,26 @@ export function buildSeries(dto: BacktestDataDTO | null | undefined): Series | n
     }
   }
   if (bars.length === 0) return null;
+  // Splits and bonuses: back-adjust earlier prices, OI and lot sizes so the series is continuous and P&L stays
+  // per today's lot (notional unchanged: price × factor, lot ÷ factor).
+  const jumps = findJumps(bars);
+  const factors = backAdjust(bars, jumps);
+  const adjustments: PriceAdjustment[] = [...jumps.entries()].sort((a, b) => a[0] - b[0]).map(([k, r]) => ({ date: bars[k].date, ratio: Math.round(r * 1000) / 1000 }));
+  if (jumps.size > 0) {
+    segments.forEach((sg, seg) => {
+      const first = bars.find((b) => b.seg === seg);
+      const factor = first ? factors[first.idx] : 1;
+      if (factor === 1) return;
+      sg.lotSize = Math.max(1, Math.round(sg.lotSize / factor));
+      if (sg.rollInClose !== null) sg.rollInClose *= factor;
+    });
+  }
   const signalDays = (dto.signalDaily ?? [])
     .filter((b) => Array.isArray(b) && b.slice(0, 5).every(fin) && b[4] > 0)
     .map((b) => ({ date: dayOf(b[0]), o: b[1], h: b[2], l: b[3], c: b[4] }))
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
     .filter((d, i, a) => i === 0 || d.date !== a[i - 1].date);
+  backAdjust(signalDays, findJumps(signalDays));
   return {
     symbol,
     source: dto.source === "futures" ? "futures" : "spot",
@@ -232,6 +308,7 @@ export function buildSeries(dto: BacktestDataDTO | null | undefined): Series | n
     bars,
     segments,
     signalDays: signalDays.length > 0 ? signalDays : null,
+    adjustments,
   };
 }
 
@@ -272,6 +349,11 @@ interface Open {
   lots: number;
   mae: number;
   mfe: number;
+  /** Positional rules: absolute stop / target and the hold limit. */
+  stopPx?: number;
+  targetPx?: number | null;
+  maxHold?: number;
+  held?: number;
 }
 
 interface Day {
@@ -439,7 +521,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       charges,
       net: gross - charges,
       daysHeld: Math.max(0, days.findIndex((d) => d.date === b.date) - days.findIndex((d) => d.date === p.date)),
-      reason: note === "session" ? "time" : note === "roll" ? "expiry" : note === "end" ? "end" : note === "target" ? "target" : "stop",
+      reason: note === "session" || note === "time" ? "time" : note === "roll" ? "expiry" : note === "end" ? "end" : note === "target" ? "target" : "stop",
       mae: p.mae,
       mfe: p.mfe,
       modelFills: 0,
@@ -560,6 +642,77 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
         close(exitIdx === -1 ? xb.c : xb.o, xb, "session");
       }
       record(d);
+    }
+  } else if (getRule(cfg.strategy)) {
+    const rule = getRule(cfg.strategy)!;
+    const rb: RuleBar[] = days.map((d) => {
+      const lastBar = d.bars[d.bars.length - 1];
+      return { date: d.date, o: d.o, h: d.h, l: d.l, c: d.c, oi: lastBar.oi, seg: lastBar.seg };
+    });
+    let pendingEntry: RuleSignal | null = null;
+    let pendingExit: string | null = null;
+    for (let i = 0; i < days.length; i++) {
+      const d = days[i];
+      const first = d.bars[0];
+      const p = pos as Open | null;
+      if (p && first.seg !== p.seg) {
+        // Roll at both closes on the previous expiry day; the rule's levels move by the price gap.
+        const prevDay = days[i - 1];
+        const rollIn = series.segments[first.seg]?.rollInClose ?? first.o;
+        const gap = rollIn - prevDay.c;
+        const keep = { dir: p.dir, stopPx: p.stopPx, targetPx: p.targetPx, maxHold: p.maxHold, held: p.held };
+        const at = { t: prevDay.bars[prevDay.bars.length - 1].t, date: prevDay.date };
+        close(prevDay.c, at, "roll");
+        open(keep.dir, rollIn, { ...at, seg: first.seg });
+        const np = pos as Open | null;
+        if (np) {
+          np.stopPx = keep.stopPx === undefined ? undefined : keep.stopPx + gap;
+          np.targetPx = keep.targetPx === null || keep.targetPx === undefined ? keep.targetPx : keep.targetPx + gap;
+          np.maxHold = keep.maxHold;
+          np.held = keep.held;
+        }
+      }
+      const cur = pos as Open | null;
+      if (cur && pendingExit) close(first.o, first, "signal");
+      else if (!cur && pendingEntry) {
+        const sig: RuleSignal = pendingEntry;
+        open(sig.dir, first.o, first);
+        const np = pos as Open | null;
+        if (np) {
+          np.stopPx = sig.stop;
+          np.targetPx = sig.target;
+          np.maxHold = sig.maxHold;
+          np.held = 0;
+        }
+      }
+      pendingEntry = null;
+      pendingExit = null;
+      // Stop (first) and target against today's range, then the hold limit at the close.
+      const h = pos as Open | null;
+      if (h) {
+        const stop = h.stopPx;
+        const tgt = h.targetPx;
+        if (stop !== undefined && (h.dir === 1 ? d.l <= stop : d.h >= stop)) close(h.dir === 1 ? Math.min(d.o, stop) : Math.max(d.o, stop), first, "stop");
+        else if (tgt !== null && tgt !== undefined && (h.dir === 1 ? d.h >= tgt : d.l <= tgt)) close(h.dir === 1 ? Math.max(d.o, tgt) : Math.min(d.o, tgt), first, "target");
+        else {
+          h.held = (h.held ?? 0) + 1;
+          if (h.maxHold !== undefined && h.held >= h.maxHold) close(d.c, { t: d.bars[d.bars.length - 1].t, date: d.date }, "time");
+        }
+      }
+      record(d);
+      // Signals at today's close for the next open.
+      const open2 = pos as Open | null;
+      if (open2) pendingExit = rule.exit(rb, i, open2.dir);
+      else {
+        const sig = rule.entry(rb, i);
+        const oiOk = !oiOn || rising(d.bars[d.bars.length - 1], all[lastIdxBefore.get(d.date) ?? -1]);
+        if (sig && allowed(sig.dir, d.date, true) && oiOk) pendingEntry = sig;
+      }
+    }
+    const last = days[days.length - 1];
+    if (pos && last) {
+      close(last.c, { t: last.bars[last.bars.length - 1].t, date: last.date }, "end");
+      equityRaw[equityRaw.length - 1] = { ...equityRaw[equityRaw.length - 1], equity: cfg.capital + realised, pnl: realised };
     }
   } else {
     // Daily signals: computed on the close, acted on at the next session's open.

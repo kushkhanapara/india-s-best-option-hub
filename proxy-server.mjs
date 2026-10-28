@@ -2705,7 +2705,9 @@ export async function handleX(route, params, creds = () => null, broker = () => 
       const from = vDate(params.get("from"));
       const to = vDate(params.get("to"));
       if (!from || !to) throw new InputError("from and to are required (YYYY-MM-DD)");
-      return envelope(`futures-backtest:${b.id}${brokerCredTag(b.creds)}:${symbol}:${interval}:${from}:${to}`, 10 * 60_000, b.id, async () => {
+      // Daily candles change only after the close; intraday ranges are re-fetched more often.
+      const ttl = interval === "1d" ? 6 * 3600_000 : 10 * 60_000;
+      return envelope(`futures-backtest:${b.id}${brokerCredTag(b.creds)}:${symbol}:${interval}:${from}:${to}`, ttl, b.id, async () => {
         const r = await b.adapter.fetchFuturesBacktestData(b.creds, { symbol, interval, from, to });
         return { data: r.data };
       });

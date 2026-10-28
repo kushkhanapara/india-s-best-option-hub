@@ -319,3 +319,63 @@ describe("OI confirmation filter", () => {
     expect(r.trades[0].entryDate).toBe(new Date(Date.parse("2026-01-01T00:00:00Z") + 46 * 86_400_000).toISOString().slice(0, 10));
   });
 });
+
+describe("corporate actions (splits and bonuses)", () => {
+  const dates = (n: number) => Array.from({ length: n }, (_, i) => new Date(Date.parse("2026-01-01T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10));
+
+  it("back-adjusts prices, OI and lot size before a 1:1 bonus so it is not read as a crash", () => {
+    const d = dates(4);
+    const dto: BacktestDataDTO = {
+      symbol: "HDFCBANK",
+      interval: "1d",
+      source: "futures",
+      segments: [
+        {
+          key: "F",
+          expiry: "2026-02-24",
+          lotSize: 550,
+          prevExpiry: null,
+          bars: [
+            [...b(d[0], "00:00", 1990, 2010, 1980, 2000), 1_000_000] as unknown as Bar,
+            [...b(d[1], "00:00", 2000, 2020, 1995, 2010), 1_100_000] as unknown as Bar,
+            [...b(d[2], "00:00", 1006, 1012, 1000, 1010), 2_300_000] as unknown as Bar, // ex-bonus: price halves, OI doubles
+            [...b(d[3], "00:00", 1010, 1020, 1005, 1015), 2_400_000] as unknown as Bar,
+          ],
+        },
+      ],
+    };
+    const s = buildSeries(dto)!;
+    expect(s.adjustments.map((x) => x.date)).toEqual([d[2]]);
+    expect(s.adjustments[0].ratio).toBeCloseTo(1006 / 2010, 2);
+    // earlier bars on the new scale
+    expect(s.bars[1].c).toBeCloseTo(2010 * (1006 / 2010), 6);
+    expect(s.bars[0].oi).toBeCloseTo(1_000_000 / (1006 / 2010), 0);
+    expect(s.segments[0].lotSize).toBe(Math.round(550 / (1006 / 2010)));
+    expect(s.bars[3].c).toBe(1015);
+  });
+
+  it("leaves normal moves and contract rolls alone", () => {
+    const d = dates(3);
+    const s = buildSeries({
+      symbol: "NIFTY",
+      interval: "1d",
+      source: "spot",
+      segments: [{ key: "S", expiry: null, lotSize: 75, prevExpiry: null, bars: [b(d[0], "00:00", 100, 101, 99, 100), b(d[1], "00:00", 92, 93, 88, 90), b(d[2], "00:00", 90, 95, 89, 94)] }],
+    })!;
+    expect(s.adjustments).toEqual([]);
+    expect(s.bars[0].c).toBe(100);
+  });
+
+  it("a position held over a bonus does not book a fake 50% loss", () => {
+    const d = dates(70);
+    // steady uptrend, 1:1 bonus on day 40
+    const raw = d.map((dt, i) => {
+      // accelerating (a straight line puts MACD on its signal line), halved by the bonus from day 40
+      const p = (100 + i + i * i * 0.02) * (i >= 40 ? 0.5 : 1);
+      return b(dt, "00:00", p - 0.2, p + 1, p - 1, p);
+    });
+    const dto = { ...spot(raw, "1d") };
+    const r = runFuturesBacktest(buildSeries(dto)!, cfg({ strategy: "macd" }));
+    expect(r.trades.every((t) => t.net > -1000)).toBe(true);
+  });
+});

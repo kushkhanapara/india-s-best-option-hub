@@ -54,6 +54,7 @@ const EXIT_LABEL: Record<FuturesTrade["exitNote"], string> = {
   target: "Target",
   session: "Session end",
   signal: "Signal flip",
+  time: "Hold limit",
   roll: "Rolled",
   end: "End of data",
 };
