@@ -25,6 +25,7 @@ import {
   type SplitHalf,
   type StrategyId,
   type TrendFilter,
+  type OiFilter,
   type BarInterval,
   BAR_INTERVALS,
 } from "@/lib/futures-backtest/engine";
@@ -551,6 +552,36 @@ export function FuturesBacktestPanel() {
               </SelectContent>
             </Select>
           </div>
+          <div className="space-y-1">
+            <Label htmlFor={`${id}-oi`}>OI confirmation</Label>
+            <Select
+              value={!intraday && cfg.oiFilter === "recent" ? "day" : cfg.oiFilter}
+              onValueChange={(v) => patch({ oiFilter: v as OiFilter })}
+            >
+              <SelectTrigger id={`${id}-oi`} className="w-52">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">Off</SelectItem>
+                <SelectItem value="day">
+                  {intraday ? "OI up vs yesterday's close" : "OI up on the signal day"}
+                </SelectItem>
+                {intraday ? <SelectItem value="recent">OI up over the last 3 bars</SelectItem> : null}
+              </SelectContent>
+            </Select>
+          </div>
+          {cfg.oiFilter !== "none" ? (
+            <NumField
+              id={`${id}-oimin`}
+              label="Min OI rise"
+              value={cfg.oiMinPct}
+              step={0.5}
+              min={0}
+              max={50}
+              suffix="%"
+              onChange={(oiMinPct) => patch({ oiMinPct })}
+            />
+          ) : null}
           {cfg.strategy === "dual-thrust" ? (
             <div className="space-y-1">
               <Label htmlFor={`${id}-rev`}>Reversals a day</Label>
@@ -572,7 +603,8 @@ export function FuturesBacktestPanel() {
           ) : null}
           <p className="pb-1.5 text-body-sm text-muted-foreground">
             Stop and target are % of the entry price; empty = off. The trend filter only allows trades in the direction
-            of yesterday's daily trend.
+            of yesterday's daily trend. OI confirmation only enters when open interest is rising with the move (long
+            buildup for longs, short buildup for shorts); it needs futures data.
           </p>
         </div>
         <div className="flex flex-wrap items-end gap-3">
@@ -732,6 +764,12 @@ export function FuturesBacktestPanel() {
               Trades CSV
             </Button>
           </div>
+          {r.oiFilter === "unavailable" ? (
+            <p className="rounded-tile bg-wash-warning px-3 py-2 text-body-sm text-warning">
+              OI confirmation was not applied: this run uses spot prices, which have no open interest. It needs futures
+              data (Upstox Plus, up to about 6 months back).
+            </p>
+          ) : null}
           {bt.source === "spot" && bt.reason ? (
             <p className="rounded-tile bg-wash-warning px-3 py-2 text-body-sm text-warning">
               {bt.reason} Prices are the spot, so futures basis and roll costs are not in these numbers; charges are

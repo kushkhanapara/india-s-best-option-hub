@@ -188,7 +188,7 @@ Candles for the futures backtester from the active broker (Upstox, `x-broker-id`
 ```ts
 { symbol: string; interval: "1m" | "3m" | "5m" | "15m" | "1d"; source: "futures" | "spot"; reason?: string;
   segments: Array<{ key: string; expiry: string | null; lotSize: number | null; prevExpiry: string | null;
-    bars: Array<[epochSec, open, high, low, close, volume]> }>;
+    bars: Array<[epochSec, open, high, low, close, volume, oi | null]> }>; // oi: futures only
   signalDaily: Array<[epochSec, open, high, low, close, volume]> | null }
 ```
 

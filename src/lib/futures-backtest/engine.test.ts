@@ -238,3 +238,84 @@ describe("trend warm-up from the underlying's daily bars", () => {
     expect(r.trades).toHaveLength(0);
   });
 });
+
+describe("OI confirmation filter", () => {
+  /** Bar with open interest as the 7th element. */
+  const bo = (date: string, hhmm: string, o: number, h: number, l: number, c: number, oi: number | null) =>
+    [...b(date, hhmm, o, h, l, c), oi] as unknown as Bar;
+  const fut = (bars: Bar[]): BacktestDataDTO => ({ symbol: "NIFTY", interval: "15m", source: "futures", segments: [{ key: "F", expiry: "2026-10-27", lotSize: 75, prevExpiry: null, bars }] });
+  // Day 1 range 5, closing OI 1000. Day 2 opens 106 → buy trigger 108.5, crossed on the 09:30 bar.
+  const day1 = [bo("2026-10-26", "09:15", 102, 110, 100, 105, 900), bo("2026-10-26", "15:15", 105, 105, 105, 105, 1000)];
+  const day2 = (oiAt0915: number) => [
+    bo("2026-10-27", "09:15", 106, 107, 105.5, 106.5, oiAt0915),
+    bo("2026-10-27", "09:30", 106.5, 110, 106, 109, 1200),
+    bo("2026-10-27", "15:15", 109, 109, 109, 109, 1200),
+  ];
+  const run = (bars: Bar[], p: Partial<FuturesBacktestConfig>) => runFuturesBacktest(buildSeries(fut(bars))!, cfg(p));
+
+  it("'day' allows the breakout when OI at the last completed bar is above yesterday's close", () => {
+    const r = run([...day1, ...day2(1100)], { oiFilter: "day" });
+    expect(r.oiFilter).toBe("applied");
+    expect(r.trades.map((t) => t.side)).toEqual(["LONG"]);
+  });
+
+  it("'day' blocks it when OI has fallen (the entry bar's own OI is not used: it is not complete yet)", () => {
+    expect(run([...day1, ...day2(950)], { oiFilter: "day" }).trades).toHaveLength(0);
+  });
+
+  it("needs the rise to exceed the minimum %", () => {
+    expect(run([...day1, ...day2(1050)], { oiFilter: "day", oiMinPct: 10 }).trades).toHaveLength(0);
+    expect(run([...day1, ...day2(1150)], { oiFilter: "day", oiMinPct: 10 }).trades).toHaveLength(1);
+  });
+
+  it("'recent' compares with the OI three bars before the last completed bar", () => {
+    const rising = [
+      bo("2026-10-26", "09:15", 102, 110, 100, 105, 900),
+      bo("2026-10-26", "15:15", 105, 105, 105, 105, 1000),
+      bo("2026-10-27", "09:15", 106, 106.4, 105.5, 106, 1010),
+      bo("2026-10-27", "09:30", 106, 106.4, 105.5, 106, 1020),
+      bo("2026-10-27", "09:45", 106, 106.4, 105.5, 106, 1100), // vs 3 bars back (1000): rising
+      bo("2026-10-27", "10:00", 106, 110, 106, 109, 1100),
+      bo("2026-10-27", "15:15", 109, 109, 109, 109, 1100),
+    ];
+    expect(run(rising, { oiFilter: "recent" }).trades.map((t) => t.side)).toEqual(["LONG"]);
+    const falling = rising.map((x, k) => (k === 4 ? bo("2026-10-27", "09:45", 106, 106.4, 105.5, 106, 980) : x));
+    expect(run(falling, { oiFilter: "recent" }).trades).toHaveLength(0);
+  });
+
+  it("never compares OI across a roll", () => {
+    const dto: BacktestDataDTO = {
+      symbol: "NIFTY",
+      interval: "15m",
+      source: "futures",
+      segments: [
+        { key: "A", expiry: "2026-10-26", lotSize: 75, prevExpiry: null, bars: day1 },
+        { key: "B", expiry: "2026-11-24", lotSize: 75, prevExpiry: "2026-10-26", bars: day2(5_000_000) },
+      ],
+    };
+    expect(runFuturesBacktest(buildSeries(dto)!, cfg({ oiFilter: "day" })).trades).toHaveLength(0);
+  });
+
+  it("is reported unavailable (and not applied) on spot data without OI", () => {
+    const plain = [b("2026-10-26", "09:15", 102, 110, 100, 105), b("2026-10-26", "15:15", 105, 105, 105, 105), b("2026-10-27", "09:15", 106, 107, 105.5, 106.5), b("2026-10-27", "09:30", 106.5, 110, 106, 109), b("2026-10-27", "15:15", 109, 109, 109, 109)];
+    const r = runFuturesBacktest(buildSeries(spot(plain))!, cfg({ oiFilter: "day" }));
+    expect(r.oiFilter).toBe("unavailable");
+    expect(r.trades).toHaveLength(1);
+  });
+
+  it("daily strategies enter only after an OI rise and keep the position when OI later falls", () => {
+    const days = Array.from({ length: 60 }, (_, i) => {
+      const d = new Date(Date.parse("2026-01-01T00:00:00Z") + i * 86_400_000).toISOString().slice(0, 10);
+      const c = 100 + i + i * i * 0.01;
+      // OI flat until day 45, rises on day 45, then falls
+      const oi = i < 45 ? 1000 : i === 45 ? 1200 : 1200 - (i - 45) * 10;
+      return bo(d, "00:00", c - 0.5, c + 1, c - 1, c, oi);
+    });
+    const dto: BacktestDataDTO = { symbol: "NIFTY", interval: "1d", source: "futures", segments: [{ key: "F", expiry: "2026-12-29", lotSize: 75, prevExpiry: null, bars: days }] };
+    const r = runFuturesBacktest(buildSeries(dto)!, cfg({ strategy: "macd", oiFilter: "day" }));
+    expect(r.trades).toHaveLength(1);
+    expect(r.trades[0]).toMatchObject({ side: "LONG", exitNote: "end" });
+    // entered on the open after the OI rise on day 45
+    expect(r.trades[0].entryDate).toBe(new Date(Date.parse("2026-01-01T00:00:00Z") + 46 * 86_400_000).toISOString().slice(0, 10));
+  });
+});

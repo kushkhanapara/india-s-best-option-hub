@@ -12,6 +12,7 @@ const result = (all: Partial<BacktestStats>, first?: Partial<BacktestStats>, las
     days: 100,
     from: "2026-05-01",
     to: "2026-10-27",
+    oiFilter: "off",
     split: first && last ? { first: { label: "a", from: null, to: null, stats: stats(first) }, last: { label: "b", from: null, to: null, stats: stats(last) } } : null,
   }) as FuturesBacktestResult;
 

@@ -2,7 +2,11 @@ import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import App from "./App.tsx";
 import { registerServiceWorker } from "@/lib/marketData/serviceWorker";
+import { installDomGuard } from "@/lib/domGuard";
 import "./index.css";
+
+// Before the first render: extensions that rewrite tickers into links must not crash React's DOM updates.
+installDomGuard();
 
 createRoot(document.getElementById("root")!).render(<App />);
 

@@ -43,16 +43,19 @@ export function dateChunks(from, to, days) {
   return out;
 }
 
+/** Open interest at the candle's close, or null (spot candles have none). */
+const oiOrNull = (v) => (Number(v) > 0 ? Number(v) : null);
+
 const toRows = (candles) =>
   candles
-    .map((c) => [c.time, c.open, c.high, c.low, c.close, c.volume ?? 0])
+    .map((c) => [c.time, c.open, c.high, c.low, c.close, c.volume ?? 0, oiOrNull(c.oi)])
     .filter((r) => r.slice(0, 5).every(Number.isFinite) && r[4] > 0);
 
 function rowsFromRaw(raw) {
   const out = [];
   for (const c of raw ?? []) {
     const ms = Date.parse(String(c?.[0]));
-    const row = [Math.floor(ms / 1000), Number(c?.[1]), Number(c?.[2]), Number(c?.[3]), Number(c?.[4]), Number(c?.[5]) || 0];
+    const row = [Math.floor(ms / 1000), Number(c?.[1]), Number(c?.[2]), Number(c?.[3]), Number(c?.[4]), Number(c?.[5]) || 0, oiOrNull(c?.[6])];
     if (Number.isFinite(ms) && row.slice(1, 5).every(Number.isFinite) && row[4] > 0) out.push(row);
   }
   return out;
@@ -149,8 +152,9 @@ async function signalDaily(creds, underlying, from, end) {
 
 /**
  * { status, data: { symbol, interval, source: "futures" | "spot", reason?, segments: [{ key, expiry, lotSize,
- *   prevExpiry, bars: [[epochSec, o, h, l, c, v]] }], signalDaily: Bar[] | null } }. Spot mode has one segment
- * with expiry/lotSize null.
+ *   prevExpiry, bars: [[epochSec, o, h, l, c, v, oi | null]] }], signalDaily: Bar[] | null } }. Futures bars carry the
+ * open interest at each candle's close (the OI confirmation filter reads it); spot bars have oi null. Spot mode has
+ * one segment with expiry/lotSize null.
  */
 export async function fetchFuturesBacktestData(creds, { symbol, interval, from, to } = {}, { now = Date.now() } = {}) {
   const sym = String(symbol ?? "").toUpperCase();

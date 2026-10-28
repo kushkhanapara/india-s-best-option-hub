@@ -28,6 +28,13 @@
  *    carries from ~120 days before the range, so they signal from the first day (and see no roll jumps).
  *  - maxReversals (Dual Thrust): reversals allowed per day; once used up, the opposite trigger only
  *    exits and the day is over.
+ *  - oiFilter: a new position needs open interest rising (long buildup for longs, short buildup for
+ *    shorts). "day" compares the OI at the last completed bar with the previous session's closing OI;
+ *    "recent" compares it with the OI OI_LOOKBACK_BARS bars earlier. Both read completed bars only and the
+ *    same contract only (no comparison across a roll), and need the rise to exceed oiMinPct. Daily
+ *    strategies compare the signal day's closing OI with the day before. It gates entries only: an open
+ *    position is never closed for lack of OI. Spot data has no OI, so the filter is reported unavailable
+ *    and not applied.
  *
  * The split compares the first two-thirds of the sessions with the last third: a rule tuned to the
  * whole period often holds up in the first part only.
@@ -47,6 +54,9 @@ import { emaSeries, parabolicSar, type Bar } from "@/lib/futures-screener/signal
 export type StrategyId = "dual-thrust" | "orb" | "sar" | "macd";
 export type ExitNote = "reverse" | "opposite" | "stop" | "target" | "session" | "signal" | "roll" | "end";
 export type TrendFilter = "none" | "sar" | "macd";
+export type OiFilter = "none" | "day" | "recent";
+/** Bars back for the "recent" OI filter. */
+export const OI_LOOKBACK_BARS = 3;
 
 export type BarInterval = "1m" | "3m" | "5m" | "15m" | "1d";
 /** Intraday bar sizes the backtester offers (Upstox serves 1–15 minute bars back to January 2022). */
@@ -92,6 +102,10 @@ export interface FuturesBacktestConfig {
   trendFilter: TrendFilter;
   /** Dual Thrust reversals per day (null = unlimited, 0 = never reverse). */
   maxReversals: number | null;
+  /** Only enter when open interest is rising (see the header). */
+  oiFilter: OiFilter;
+  /** Minimum OI rise for the filter, % (0 = any rise). */
+  oiMinPct: number;
 }
 
 export const DEFAULT_FB_CONFIG: Omit<FuturesBacktestConfig, "symbol"> = {
@@ -110,6 +124,8 @@ export const DEFAULT_FB_CONFIG: Omit<FuturesBacktestConfig, "symbol"> = {
   targetPct: null,
   trendFilter: "none",
   maxReversals: null,
+  oiFilter: "none",
+  oiMinPct: 0,
 };
 
 // ── Input series ──
@@ -119,8 +135,11 @@ export interface SegmentDTO {
   expiry?: string | null;
   lotSize?: number | null;
   prevExpiry?: string | null;
-  bars?: Bar[];
+  /** [epochSec, o, h, l, c, volume, oi?]: futures candles carry the OI at the close. */
+  bars?: CandleRow[];
 }
+
+export type CandleRow = [number, number, number, number, number, number, (number | null)?];
 
 export interface BacktestDataDTO {
   symbol?: string;
@@ -141,6 +160,10 @@ interface SeriesBar {
   l: number;
   c: number;
   seg: number;
+  /** Open interest at the bar's close (null: unknown, e.g. spot data). */
+  oi: number | null;
+  /** Position in Series.bars. */
+  idx: number;
 }
 
 interface OhlcDay {
@@ -192,7 +215,8 @@ export function buildSeries(dto: BacktestDataDTO | null | undefined): Series | n
     segments.push({ expiry: s.expiry ?? null, lotSize: lot, rollInClose: onPrev.length ? onPrev[onPrev.length - 1][4] : null });
     for (const b of own) {
       if (bars.length && b[0] <= bars[bars.length - 1].t) continue;
-      bars.push({ t: b[0], date: dayOf(b[0]), minutes: minutesOf(b[0]), o: b[1], h: b[2], l: b[3], c: b[4], seg });
+      const oi = b[6];
+      bars.push({ t: b[0], date: dayOf(b[0]), minutes: minutesOf(b[0]), o: b[1], h: b[2], l: b[3], c: b[4], seg, oi: fin(oi) && oi > 0 ? oi : null, idx: bars.length });
     }
   }
   if (bars.length === 0) return null;
@@ -234,6 +258,8 @@ export interface FuturesBacktestResult {
   to: string | null;
   /** First two-thirds of the sessions vs the last third (null with under 6 sessions). */
   split: { first: SplitHalf; last: SplitHalf } | null;
+  /** "unavailable" when the filter was asked for but the data has no OI (spot), so it was not applied. */
+  oiFilter: "off" | "applied" | "unavailable";
 }
 
 interface Open {
@@ -333,6 +359,30 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     return at === -1 ? 0 : dirs[at];
   };
   const trend = cfg.trendFilter === "none" ? null : directions(cfg.trendFilter);
+
+  // OI confirmation: rising OI on the same contract, read from completed bars only.
+  const all = series.bars;
+  const oiUsable = all.some((b) => b.oi !== null);
+  const oiOn = cfg.oiFilter !== "none" && oiUsable;
+  const minRise = 1 + Math.max(0, fin(cfg.oiMinPct) ? cfg.oiMinPct : 0) / 100;
+  const lastIdxBefore = new Map<string, number>(); // date -> index of the previous session's last bar
+  {
+    let prevLast = -1;
+    for (let k = 0; k < all.length; k++) {
+      if (k > 0 && all[k].date !== all[k - 1].date) prevLast = k - 1;
+      if (!lastIdxBefore.has(all[k].date)) lastIdxBefore.set(all[k].date, prevLast);
+    }
+  }
+  const rising = (now: SeriesBar | undefined, ref: SeriesBar | undefined) =>
+    !!now && !!ref && now.seg === ref.seg && now.oi !== null && ref.oi !== null && now.oi > ref.oi * minRise;
+  /** May an intraday entry on bar `b` go ahead under the OI filter? */
+  const oiOkAt = (b: SeriesBar) => {
+    if (!oiOn) return true;
+    const now = all[b.idx - 1];
+    if (!now) return false;
+    const ref = cfg.oiFilter === "recent" ? all[now.idx - OI_LOOKBACK_BARS] : all[lastIdxBefore.get(now.date) ?? -1];
+    return rising(now, ref);
+  };
   let realised = 0;
   let pos: Open | null = null;
   const equityRaw: Array<Omit<EquityPoint, "drawdown" | "drawdownPct">> = [];
@@ -436,7 +486,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       const exitIdx = bars.findIndex((b) => b.minutes >= cfg.exitMinutes);
       const tradeBars = exitIdx === -1 ? bars : bars.slice(0, exitIdx);
       // The trend filter reads completed sessions only.
-      const can = (dir: 1 | -1) => allowed(dir, d.date, false);
+      const can = (dir: 1 | -1, b: SeriesBar) => allowed(dir, d.date, false) && oiOkAt(b);
       let dayDone = false;
       if (cfg.strategy === "dual-thrust" && i >= cfg.lookback) {
         const w = days.slice(i - cfg.lookback, i);
@@ -458,7 +508,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
                 const px = dir === 1 ? Math.max(b.o, buy) : Math.min(b.o, sell);
                 if (cur) {
                   const capped = maxRev !== null && reversals >= maxRev;
-                  if (capped || !can(dir)) {
+                  if (capped || !can(dir, b)) {
                     close(px, b, "opposite");
                     if (capped) {
                       dayDone = true;
@@ -469,7 +519,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
                   close(px, b, "reverse");
                   reversals += 1;
                 }
-                if (can(dir)) open(dir, px, b);
+                if (can(dir, b)) open(dir, px, b);
               }
             }
             mark(b.c);
@@ -492,10 +542,10 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
                 else if (cur.dir === -1 && b.h >= hi) close(Math.max(b.o, hi), b, "stop");
               }
             } else if (!traded) {
-              if (b.h > hi && can(1)) {
+              if (b.h > hi && can(1, b)) {
                 open(1, Math.max(b.o, hi), b);
                 traded = true;
-              } else if (b.l < lo && can(-1)) {
+              } else if (b.l < lo && can(-1, b)) {
                 open(-1, Math.min(b.o, lo), b);
                 traded = true;
               }
@@ -517,6 +567,8 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     let wanted: 0 | 1 | -1 = 0;
     /** Direction stopped out or taken profit in; not re-entered until the signal changes. */
     let blocked: 0 | 1 | -1 = 0;
+    /** The signal day's closing OI rose (daily bars: one bar per day). */
+    let entryOiOk = !oiOn;
     for (let i = 0; i < days.length; i++) {
       const d = days[i];
       const first = d.bars[0];
@@ -531,8 +583,10 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
         open(dir, rollIn, { ...at, seg: first.seg });
       }
       if (blocked !== 0 && wanted !== blocked) blocked = 0;
-      const target: 0 | 1 | -1 = wanted === blocked ? 0 : wanted;
+      let target: 0 | 1 | -1 = wanted === blocked ? 0 : wanted;
       const cur = pos as Open | null;
+      // OI gates new entries only; a position already on the signalled side is kept.
+      if (target !== 0 && target !== (cur?.dir ?? 0) && !entryOiOk) target = 0;
       if (target !== (cur?.dir ?? 0)) {
         if (cur) close(first.o, first, "signal");
         if (target !== 0) open(target, first.o, first);
@@ -544,6 +598,10 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
       // Signal for tomorrow from today's close.
       const dir = asOf(own, d.date, true);
       wanted = dir !== 0 && allowed(dir, d.date, true) ? dir : 0;
+      if (oiOn) {
+        const today = d.bars[d.bars.length - 1];
+        entryOiOk = rising(today, all[lastIdxBefore.get(d.date) ?? -1]);
+      }
     }
     const last = days[days.length - 1];
     if (pos && last) {
@@ -569,6 +627,7 @@ export function runFuturesBacktest(series: Series, cfg: FuturesBacktestConfig): 
     from: days[0]?.date ?? null,
     to: days[days.length - 1]?.date ?? null,
     split,
+    oiFilter: cfg.oiFilter === "none" ? "off" : oiUsable ? "applied" : "unavailable",
   };
 }
 

@@ -55,6 +55,8 @@ describe("fetchFuturesBacktestData", () => {
       ["NSE_FO|1|29-09-2026", "2026-09-29", 75, null, 2],
       ["NSE_FO|2001", "2026-11-24", 65, "2026-09-29", 2],
     ]);
+    // futures bars keep the open interest at the close (7th element)
+    expect(r.data.segments[0].bars[0][6]).toBe(5);
     // the 2026-10-27 expiry is today: still listed, not asked for as expired
     expect(stub.calls.some((c) => c.url.includes("expiry_date=2026-10-27"))).toBe(false);
   });
