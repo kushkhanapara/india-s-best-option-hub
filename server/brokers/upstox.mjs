@@ -14,6 +14,9 @@
  * Today the user pastes the access token; exchangeAuthCode() is the server half for a future callback
  * route. Tokens expire at 3:30 AM IST the next day; 401 / UDAPI100050 surface as UPSTREAM_AUTH.
  *
+ * Underlyings: the six indices use fixed keys; NSE F&O stocks resolve to their NSE_EQ key from the daily
+ * instrument master (underlyingKey in upstoxInstruments.mjs).
+ *
  * Option chain: native GET /v2/option/chain (instrument_key + expiry_date) with LTP, OI, previous OI,
  * bid/ask and broker Greeks per strike. option_greeks.iv is already a percentage (the official sample
  * shows 262.31 and 50.78), so it is passed through unchanged; the old "< 2 means fraction" rescaling
@@ -23,7 +26,7 @@
 import { computeIVAndGreeks, daysBetween } from "../lib/blackScholes.mjs";
 import { BrokerError, BrokerInputError, normaliseError as baseNormalise } from "./contract.mjs";
 import { UPSTOX_API, upstoxFetch } from "./upstoxClient.mjs";
-import { INDEX_KEYS } from "./upstoxInstruments.mjs";
+import { underlyingKey } from "./upstoxInstruments.mjs";
 import { orderFeatures } from "./upstoxOrders.mjs";
 
 export const id = "upstox";
@@ -56,12 +59,6 @@ export const capabilities = {
   ...orderFeatures,
 };
 
-function indexKey(symbol) {
-  const key = INDEX_KEYS[symbol];
-  if (!key) throw new Error(`Unknown symbol for Upstox: ${symbol}. Supported: ${Object.keys(INDEX_KEYS).join(", ")}`);
-  return key;
-}
-
 /** One cheap authenticated call: GET /v2/user/profile. */
 export async function testConnection(creds = {}) {
   try {
@@ -76,7 +73,7 @@ export async function testConnection(creds = {}) {
 }
 
 export async function fetchExpiryList(creds, symbol) {
-  const body = await upstoxFetch("/v2/option/contract", creds, { query: { instrument_key: indexKey(symbol) } });
+  const body = await upstoxFetch("/v2/option/contract", creds, { query: { instrument_key: await underlyingKey(symbol) } });
   const expiries = [...new Set((body.data ?? []).map((c) => String(c.expiry ?? "").slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))];
   return { status: "success", data: expiries.sort() };
 }
@@ -104,7 +101,7 @@ function buildLeg(side, ctx) {
 }
 
 export async function fetchOptionChain(creds, symbol, expiry) {
-  const key = indexKey(symbol);
+  const key = await underlyingKey(symbol);
   let resolved = expiry;
   if (!resolved) {
     resolved = (await fetchExpiryList(creds, symbol)).data[0];
@@ -129,7 +126,7 @@ export async function fetchOptionChain(creds, symbol, expiry) {
 
 /** LTP V3: data keyed "SEGMENT:SYMBOL", each row echoing instrument_token (= the key we sent). */
 export async function fetchLTP(creds, symbol) {
-  const key = indexKey(symbol);
+  const key = await underlyingKey(symbol);
   const body = await upstoxFetch("/v3/market-quote/ltp", creds, { query: { instrument_key: key } });
   const rows = Object.values(body.data ?? {});
   const match = rows.find((r) => r?.instrument_token === key) ?? (rows.length === 1 ? rows[0] : null);
@@ -167,3 +164,6 @@ export { resolveInstrumentKey, fetchInstruments } from "./upstoxInstruments.mjs"
 export { fetchQuotes, fetchDepth, fetchHistorical, fetchPositions, fetchHoldings, fetchFunds } from "./upstoxData.mjs";
 export { buildOrderBody, buildModifyBody, placeOrder, modifyOrder, cancelOrder, fetchOrderBook, fetchTradeBook } from "./upstoxOrders.mjs";
 export { createFeed } from "./upstoxFeed.mjs";
+export { fetchFuturesSnapshot } from "./upstoxFutures.mjs";
+export { fetchFuturesSignalData } from "./upstoxSignals.mjs";
+export { fetchFuturesBacktestData } from "./upstoxBacktest.mjs";

@@ -167,7 +167,7 @@ Array<{ date: string; symbol: string; name: string; client: string; side: "BUY" 
 ```
 
 ### `GET /api/x/chain-multi?symbol=&expiries=next3|all|<iso,iso,…>`
-Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s), otherwise NSE option-chain-v3. `all` is capped at 8 expiries. SENSEX and BANKEX need Dhan keys.
+The active non-Dhan broker first when the browser sends `x-broker-id` + `x-broker-credentials` (Upstox; `meta.source: "upstox"`), then Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s), otherwise NSE option-chain-v3. `all` is capped at 8 expiries. SENSEX and BANKEX need Dhan or Upstox keys.
 ```ts
 {
   symbol: string;
@@ -181,6 +181,30 @@ Dhan when keys are present (one option-chain call per expiry, paced at 1 per 3 s
 // { ltp, oi, oiChange, volume, iv /* % */, delta, gamma, theta, vega, bidPrice, askPrice,
 //   change?, pChange?, prevClose?, bidQty?, askQty?, securityId? }
 // NSE legs carry zero Greeks; enrich them client-side with enrichChain() from @/lib/options.
+```
+
+### `GET /api/x/futures-backtest-data?symbol=&interval=1m|3m|5m|15m|1d&from=&to=`
+Candles for the futures backtester from the active broker (Upstox, `x-broker-id` + `x-broker-credentials`; 422 `no-live-broker` without one). With Upstox Plus it stitches the near-month future from the expired-instruments APIs (about six months back) plus the listed contracts; each segment also carries its bars on the previous expiry day so a position can be rolled at both closes. Without Plus it falls back to the spot index or stock (`source: "spot"`, `reason` says why). `signalDaily` holds the underlying spot's daily bars from 120 days before `from`, so the trend filter and the daily strategies have a signal from the first day. Up to 186 days of 1-minute bars, 370 days of 3, 5 or 15-minute bars, or 1830 days of daily bars per request. Cached 6 h for daily bars, 10 min for intraday.
+```ts
+{ symbol: string; interval: "1m" | "3m" | "5m" | "15m" | "1d"; source: "futures" | "spot"; reason?: string;
+  segments: Array<{ key: string; expiry: string | null; lotSize: number | null; prevExpiry: string | null;
+    bars: Array<[epochSec, open, high, low, close, volume, oi | null]> }>; // oi: futures only
+  signalDaily: Array<[epochSec, open, high, low, close, volume]> | null }
+```
+
+### `GET /api/x/futures-screener`
+Live snapshot of every NSE index and stock future (near, next, far) plus its spot, from the active broker's batched quotes (Upstox: ~850 keys in 2 calls). Needs `x-broker-id: upstox` + `x-broker-credentials`; without a broker that offers it the route answers 422 with `meta.reason: "no-live-broker"` and the page falls back to the bhavcopy. Cached 5 s. OI change compares with the last OI the proxy saw on an earlier day (`.cache/snapshots/upstoxFutOI`), so it is `null` until one exists.
+```ts
+{
+  asOf: number;
+  rows: Array<{
+    symbol: string; kind: "FUTIDX" | "FUTSTK"; spot: number | null; spotChgPct: number | null;
+    basis: number | null; basisPct: number | null;
+    contracts: Array<{ token: string; tradingSymbol: string; expiry: string; lotSize: number; ltp: number | null;
+      prevClose: number | null; chgPct: number | null; oi: number | null; prevOi: number | null;
+      oiChgPct: number | null; volume: number | null; buildup: string }>;
+  }>;
+}
 ```
 Client hook: `useChainMulti(symbol, expiries)` in `src/hooks/useMarketData.ts` (falls back to a labelled sample chain).
 

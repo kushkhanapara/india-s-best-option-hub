@@ -9,7 +9,7 @@ import type { ExpiryDate, OptionData, OptionLegData } from "@/lib/mockData";
 // ── Provenance ──
 
 /** Where a value came from. "cache" = proxy last-good copy, "sample" = generated, never live. */
-export type DataSource = "dhan" | "nse" | "bse" | "yahoo" | "cache" | "sample";
+export type DataSource = "dhan" | "upstox" | "nse" | "bse" | "yahoo" | "cache" | "sample";
 
 /** Provenance attached to every hook result. */
 export interface SourceMeta {
@@ -52,7 +52,8 @@ export interface LiveOptionChainResult extends ParsedOptionChain {
   expiries: ExpiryDate[];
   /** ISO yyyy-mm-dd of the expiry this chain belongs to ("" when unknown). */
   expiry: string;
-  source: "dhan" | "nse";
+  /** "upstox" is a Dhan-shaped chain answered by Upstox; other integrated brokers report "dhan". */
+  source: "dhan" | "upstox" | "nse";
   /** True when the proxy served a last-good copy (market closed or upstream failure). */
   afterHours: boolean;
   stale: boolean;

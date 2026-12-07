@@ -116,10 +116,13 @@ export function CommandPalette({ open, onOpenChange, onShowShortcuts }: CommandP
 
   const ranked = useMemo(() => (query.trim() ? rankEntries(entries, query) : []), [entries, query]);
 
-  // Keep the best match highlighted whenever the ranking changes, so Enter opens it.
+  // Keep the best match highlighted whenever the ranking changes, so Enter opens it. Keyed on the
+  // ids, not the array: live index refreshes rebuild `ranked` every few seconds, and resetting on
+  // each rebuild snapped a hovered or arrowed-to item back to the first match.
+  const rankedKey = ranked.map((r) => r.entry.id).join("\n");
   useEffect(() => {
-    setSelected(ranked[0]?.entry.id ?? "");
-  }, [ranked]);
+    setSelected(rankedKey.split("\n")[0] ?? "");
+  }, [rankedKey]);
 
   const go = (path: string) => {
     navigate(path);

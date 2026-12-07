@@ -189,6 +189,18 @@ export const ROUTES: RouteDef[] = [
     lazy: pageLoader("Screener"),
   },
   {
+    path: "/futures-screener",
+    title: "Futures Screener",
+    navLabel: "Futures Screener",
+    group: "Chain & OI",
+    icon: "Radar",
+    keywords: ["futures", "screener", "scanner", "buildup", "long buildup", "short buildup", "short covering", "oi change", "basis", "upstox", "live"],
+    badge: "New",
+    description: "Scan index and stock futures for buildup, OI change, basis, carry and rollover, live with Upstox.",
+    page: "FuturesScreener",
+    lazy: pageLoader("FuturesScreener"),
+  },
+  {
     path: "/expiry-day",
     title: "Expiry Day",
     navLabel: "Expiry Day",
@@ -292,6 +304,18 @@ export const ROUTES: RouteDef[] = [
   },
 
   // ── Strategy ────────────────────────────────────────────────────────────
+  {
+    path: "/trade-ideas",
+    title: "Trade Ideas",
+    navLabel: "Trade Ideas",
+    group: "Strategy",
+    icon: "Lightbulb",
+    keywords: ["calls", "ideas", "signals", "buy", "sell", "futures", "breakout", "trend", "qualified", "backtest", "holding period"],
+    badge: "New",
+    description: "Futures calls from rules that passed a backtest, with the evidence, levels and holding period.",
+    page: "TradeIdeas",
+    lazy: pageLoader("TradeIdeas"),
+  },
   {
     path: "/strategy-builder",
     title: "Strategy Builder",

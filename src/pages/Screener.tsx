@@ -13,7 +13,7 @@ import { BanListPanel } from "@/components/screener/BanListPanel";
 import { RolloverPanel } from "@/components/screener/RolloverPanel";
 import { BigMoneyPanel } from "@/components/screener/BigMoneyPanel";
 import { ScanProgress } from "@/components/screener/ScanProgress";
-import { FeedBadge } from "@/components/screener/ScreenerUi";
+import { FeedBadge, Kpi } from "@/components/screener/ScreenerUi";
 import { SuggestionDialog } from "@/components/screener/SuggestionDialog";
 import { useDocumentTitle } from "@/hooks/useDocumentTitle";
 import { istDateString } from "@/lib/options";
@@ -30,7 +30,6 @@ import { getPreset, nearBanRows, presetCounts, presetRules, type PresetId } from
 import { MWPL_DANGER_PCT, type ScreenerRow } from "@/lib/screener/metrics";
 import { useScreenerData } from "@/lib/screener/useScreener";
 import { downloadText } from "@/lib/download";
-import { cn } from "@/lib/utils";
 
 const TABS = [
   { value: "table", label: "Screener" },
@@ -43,35 +42,6 @@ type TabValue = (typeof TABS)[number]["value"];
 
 function downloadCSV(csv: string, filename: string) {
   downloadText(filename, csv, "text/csv");
-}
-
-function Kpi({
-  label,
-  value,
-  tone,
-  onClick,
-  pressed,
-}: {
-  label: string;
-  value: number;
-  tone: string;
-  onClick?: () => void;
-  pressed?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-pressed={pressed}
-      className={cn(
-        "flex flex-col items-start rounded-tile border bg-card px-3 py-2 text-left shadow-card transition-[border-color,box-shadow] duration-fast hover:border-separator-strong focus-visible:shadow-focus focus-visible:outline-none",
-        pressed ? "border-primary/60 shadow-[inset_0_0_0_var(--hairline)_hsl(var(--primary)/0.6)]" : "border-separator",
-      )}
-    >
-      <span className="text-body-sm font-medium text-muted-foreground">{label}</span>
-      <span className={cn("font-num text-title tabular-nums", tone)}>{value}</span>
-    </button>
-  );
 }
 
 export default function Screener() {

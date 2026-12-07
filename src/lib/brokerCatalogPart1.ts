@@ -62,8 +62,8 @@ export const BROKERS_PART1: BrokerInfo[] = [
     docsUrl: "https://upstox.com/developer/api-documentation/",
     features: ["Option Chain", "Greeks", "Market Data", "Market Depth", "Historical Data", "Live Feed", "Portfolio"],
     fields: [
-      { key: "apiKey", label: "API Key", placeholder: "Enter Upstox API Key", type: "text", required: true, helpText: "From Upstox Developer Console" },
-      { key: "apiSecret", label: "API Secret", placeholder: "Enter Upstox API Secret", type: "password", required: true, helpText: "Used only to exchange the OAuth code for a token." },
+      { key: "apiKey", label: "API Key", placeholder: "Enter Upstox API Key", type: "text", required: false, helpText: "From Upstox Developer Console. Optional when you paste an access token." },
+      { key: "apiSecret", label: "API Secret", placeholder: "Enter Upstox API Secret", type: "password", required: false, helpText: "Optional. Used only to exchange the OAuth code for a token." },
       { key: "accessToken", label: "Access Token", placeholder: "Enter OAuth Access Token", type: "password", required: true, helpText: "Generated via the OAuth2 login. Expires at 3:30 AM IST every day." },
     ],
   },

@@ -19,7 +19,7 @@
  */
 
 import { BrokerInputError } from "./contract.mjs";
-import { upstoxFetch } from "./upstoxClient.mjs";
+import { CANDLE_TIMEOUT_MS, upstoxFetch } from "./upstoxClient.mjs";
 import { exchangeOfKey } from "./upstoxInstruments.mjs";
 
 const QUOTE_BATCH = 500;
@@ -48,7 +48,7 @@ function checkKey(token) {
 }
 
 /** Raw /v2/market-quote/quotes rows indexed by instrument_key. */
-async function quotesByKey(creds, keys) {
+export async function quotesByKey(creds, keys) {
   const out = new Map();
   for (let i = 0; i < keys.length; i += QUOTE_BATCH) {
     const chunk = keys.slice(i, i + QUOTE_BATCH);
@@ -122,10 +122,10 @@ export async function fetchHistorical(creds, { instrument, interval, from, to } 
   const fromDay = isoDay(from, "from");
   const toDay = isoDay(to, "to");
   const byTime = new Map();
-  const hist = await upstoxFetch(`/v3/historical-candle/${key}/${unit}/${step}/${toDay}/${fromDay}`, creds);
+  const hist = await upstoxFetch(`/v3/historical-candle/${key}/${unit}/${step}/${toDay}/${fromDay}`, creds, { timeoutMs: CANDLE_TIMEOUT_MS });
   addCandles(byTime, hist.data?.candles);
   if (toDay >= istToday(now) && unit !== "days") {
-    const intra = await upstoxFetch(`/v3/historical-candle/intraday/${key}/${unit}/${step}`, creds);
+    const intra = await upstoxFetch(`/v3/historical-candle/intraday/${key}/${unit}/${step}`, creds, { timeoutMs: CANDLE_TIMEOUT_MS });
     addCandles(byTime, intra.data?.candles);
   }
   return { status: "success", data: [...byTime.values()].sort((a, b) => a.time - b.time) };

@@ -61,3 +61,24 @@ export function getPreviousValue(namespace, key) {
 export function getSeries(namespace, key) {
   return readSeries(namespace, key);
 }
+
+const LATEST_WRITE_MS = 5 * 60_000;
+const lastWrite = new Map();
+
+/**
+ * Keep today's value up to date (overwrite), so that once the day is over the stored value is the
+ * last one seen — the closing value. Disk writes are throttled per key to one every 5 minutes; the
+ * first value of a new day is always written.
+ */
+export function recordLatestSnapshot(namespace, key, value) {
+  if (!Number.isFinite(value)) return;
+  const id = `${namespace}/${key}`;
+  const today = todayIST();
+  const prev = lastWrite.get(id);
+  if (prev && prev.date === today && (prev.value === value || Date.now() - prev.at < LATEST_WRITE_MS)) return;
+  const series = readSeries(namespace, key);
+  if (series.length && series[series.length - 1].date === today) series[series.length - 1].value = value;
+  else series.push({ date: today, value });
+  try { writeFileSync(filePathFor(namespace, key), JSON.stringify(series.slice(-400)), "utf-8"); } catch { /* best-effort */ }
+  lastWrite.set(id, { date: today, value, at: Date.now() });
+}
